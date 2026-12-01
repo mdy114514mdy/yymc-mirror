@@ -26,39 +26,43 @@ Minecraft Java 26.2 内容的网页版（OpusMC，作者 B 站 UP「土豆味小
 <世界名>.zip
 ├── level.dat                                    ← 种子、出生点、时间、游戏模式、三维度生成器
 ├── player.dat                                   ← 位置、背包、生命、饥饿、经验、药水效果
+├── data/minecraft/world_gen_settings.dat        ← 26.x 的种子与三维度生成器（缺了原版直接开不了世界）
+├── players/data/<uuid>.dat                      ← 26.x 的玩家数据位置（UUID 与 level.dat 的 singleplayer_uuid 一致）
 └── dimensions/minecraft/<overworld|the_nether|the_end>/
     ├── region/r.X.Z.mca                         ← 方块+生物群系+方块实体（箱子/熔炉/告示牌…）
-    └── entities/r.X.Z.mca                       ← 生物、船、矿车、展示框、盔甲架
+    ├── entities/r.X.Z.mca                       ← 生物、船、矿车、展示框、盔甲架
+    └── data/minecraft/world_gen_settings.dat    ← 同一份再放一次（本游戏的导入从这里读）
 ```
 
 拿到之后两条路都通：
 
 - **回灌本游戏**：主菜单 →「导入原版存档（.zip）」直接选它（实测逐格一致，见下）
-- **进电脑版**：解压进 `.minecraft/saves/`（写的是 26.2 的 `DataVersion 4903`，更早的版本会走数据修复器）
+- **进电脑版**：解压进 `.minecraft/saves/`，26.2 客户端/服务端都能直接打开（已用 26.2 官方服务端实测，见下）
 
 实现分三块，都在 `tools/saveexport.js`：
 
 1. **重建 `VSTATES`**：区块 → 原版方块状态的转换（`export.js` 的 `RoomExport`）依赖 `vstates_data.js`，而镜像里没这个文件（见上一节）。这里用游戏自己的正向映射 `vanillaState(BLOCKS[id], meta)` 现场扫一遍所有方块 × 16 个 meta 重建它，约 0.3 s。**顺带把「用存档开房间」那个「方块数据加载失败」也修好了。**
-2. **补 `level.dat`**：`RoomExport` 只产出房间服务要的 `world.json`，原版世界必须有 `level.dat`，否则导入端连世界根目录都找不到。
+2. **补原版世界文件**：`RoomExport` 只产出房间服务要的 `world.json`。原版 26.x 要 `level.dat`（`Version` / `spawn.pos` / `difficulty_settings` / `singleplayer_uuid` 那套新结构）+ `data/minecraft/world_gen_settings.dat`（世界生成设置在 26.x 已经搬出 level.dat）+ `players/data/<uuid>.dat`。
 3. **打包 zip**：区段文件本身已是 zlib，用 store 方式（不压缩）拼 zip，几十毫秒。
 
-### 实测（2026-12-01，无头 Chrome 152 + 本仓库 `python -m http.server`）
+### 实测（2026-12-01）
 
 | 项 | 数值 |
 |---|---|
 | 造的测试世界 | 2×2 区块，石头平台 + 楼梯 + 烧着的熔炉，种子 12345 |
 | 导出耗时 | 8.2 s（4 区块；主要是区块生成 worker 冷启动，方块多时会摊薄） |
-| 产物 | `r.0.0.mca` 24,576 B（6 段，4096 对齐）+ `player.dat` + `level.dat` 476 B |
-| zip | 25,701 B，`zipfile.testzip()` 通过，CRC 全对 |
+| 产物 | `r.0.0.mca` 24,576 B（6 段，4096 对齐）+ `level.dat` + `world_gen_settings.dat` ×2 + `players/data/<uuid>.dat` |
+| zip | 26,938 B，`zipfile.testzip()` 通过，CRC 全对 |
 | 调色板 | `minecraft:air / stone / oak_stairs / furnace` —— 烧着的熔炉正确折叠成 `furnace[lit=true]`，没有伪名漏进去 |
 | 回灌 | `VanillaImport.run()` 读回 4 区块、种子 12345、出生点 [8,72,8]；**逐格比对 blockDiff = 0** |
+| **原版 26.2 服务端** | 解压后直接 `java -jar server.jar nogui` → `Preparing level "world3"` → `Done (0.526s)`，零报错；region 文件 md5 前后一致（是读出来的，不是重新生成的） |
+| Paper 26.2（build 135） | 同一份包同样通过；缺 `world_gen_settings.dat` 的旧包在两边报的都是 `Overworld settings missing` |
 
 ### 边界（别当成 bug）
 
 - 只支持 **gen 2（新版地形）且非超平坦**的存档；老地形和超平坦会直接提示，不会导出半个包
 - 未保存的区块不在包里——导入端会用同一个种子自己生成，地形是接得上的
-- 光照不写（`isLightOn: 0`），进游戏后重新算
-- **电脑版原版 26.2 未实测**（本机没装）；能确定的是本游戏的导入流程无损吃下这个包
+- 光照不写（`isLightOn: 0`），进游戏后重新算；`Heightmaps` 也不写，原版会自己补
 - 单包上限 100 MB（`RoomExport.MAX_BYTES`），超过会提示「存档太大」
 
 

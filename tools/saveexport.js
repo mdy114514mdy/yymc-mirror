@@ -70,12 +70,12 @@ const SaveExport = (() => {
   // -------------------------------------------------------------------------
   // 2) level.dat
   // -------------------------------------------------------------------------
-  const dims = seed => ({
+  // 26.x 的维度表（generator 里不带 seed，种子在 data.seed；照原版存档抄的结构）
+  const dims = () => ({
     'minecraft:overworld': {
       type: 'minecraft:overworld',
       generator: {
         type: 'minecraft:noise',
-        seed,
         settings: 'minecraft:overworld',
         biome_source: {
           type: 'minecraft:multi_noise',
@@ -87,7 +87,6 @@ const SaveExport = (() => {
       type: 'minecraft:the_nether',
       generator: {
         type: 'minecraft:noise',
-        seed,
         settings: 'minecraft:nether',
         biome_source: {
           type: 'minecraft:multi_noise',
@@ -99,7 +98,6 @@ const SaveExport = (() => {
       type: 'minecraft:the_end',
       generator: {
         type: 'minecraft:noise',
-        seed,
         settings: 'minecraft:end',
         biome_source: {
           type: 'minecraft:the_end'
@@ -107,43 +105,77 @@ const SaveExport = (() => {
       }
     }
   });
-  async function levelDat(meta, info) {
-    const seed = typeof meta.seed === 'bigint' ? meta.seed : BigInt(Math.trunc(meta.seed || 0));
-    const sp = info.spawn || [0, 64, 0];
+  const seedOf = meta => typeof meta.seed === 'bigint' ? meta.seed : BigInt(Math.trunc(meta.seed || 0));
+
+  // 26.x 把世界生成设置从 level.dat 搬到了 data/minecraft/world_gen_settings.dat。
+  // 没有这个文件，原版客户端/服务端直接 "Overworld settings missing"，开不了世界。
+  async function worldGenSettings(meta) {
+    return NBT.deflate(NBT.write({
+      DataVersion: DATA_VERSION,
+      data: {
+        seed: seedOf(meta),
+        generate_structures: NBT.byte(1),
+        bonus_chest: NBT.byte(meta.bonus ? 1 : 0),
+        dimensions: dims()
+      }
+    }), 'gzip');
+  }
+
+  // level.dat：字段与原版 26.2 存档一一对应（Version / spawn / difficulty_settings / singleplayer_uuid）
+  async function levelDat(meta, info, uuid) {
+    const sp = (info.spawn || [0, 64, 0]).map(Math.floor);
     const t = Math.max(0, Math.floor(meta.time || 0));
+    const diff = ['peaceful', 'easy', 'normal', 'hard'][Math.max(0, Math.min(3, meta.difficulty | 0))];
     const data = {
       DataVersion: DATA_VERSION,
       version: 19133,
       LevelName: String(meta.name || 'world').slice(0, 64),
       GameType: meta.mode === 'creative' ? 1 : 0,
-      Difficulty: Math.max(0, Math.min(3, meta.difficulty | 0)),
-      DifficultyLocked: NBT.byte(0),
-      hardcore: NBT.byte(meta.hardcore ? 1 : 0),
-      allowCommands: NBT.byte(1),
-      initialized: NBT.byte(1),
       Time: BigInt(t),
-      DayTime: BigInt(t),
       LastPlayed: BigInt(Date.now()),
-      SpawnX: Math.floor(sp[0]),
-      SpawnY: Math.floor(sp[1]),
-      SpawnZ: Math.floor(sp[2]),
-      raining: NBT.byte(meta.weather ? 1 : 0),
-      rainTime: 12000,
-      thunderTime: 6000,
-      ServerBrands: ['yymc'],
+      initialized: NBT.byte(1),
+      allowCommands: NBT.byte(1),
+      WasModded: NBT.byte(0),
+      singleplayer_uuid: uuid,
+      ServerBrands: ['vanilla'],
       DataPacks: {
         Enabled: ['vanilla']
       },
-      WorldGenSettings: {
-        seed,
-        generate_features: NBT.byte(1),
-        bonus_chest: NBT.byte(meta.bonus ? 1 : 0),
-        dimensions: dims(seed)
+      Version: {
+        Id: DATA_VERSION,
+        Name: '26.2',
+        Series: 'main',
+        Snapshot: NBT.byte(0)
+      },
+      difficulty_settings: {
+        difficulty: diff,
+        hardcore: NBT.byte(meta.hardcore ? 1 : 0),
+        locked: NBT.byte(0)
+      },
+      spawn: {
+        dimension: 'minecraft:overworld',
+        pos: Int32Array.from(sp),
+        yaw: NBT.float(0),
+        pitch: NBT.float(0)
       }
     };
     return NBT.deflate(NBT.write({
       Data: data
     }), 'gzip');
+  }
+
+  // 玩家文件：26.x 放 players/data/<uuid>.dat，root 直接是玩家标签（没有 Data 包装）
+  const uuidHex = uuid => [...uuid].map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+  const playerPath = uuid => {
+    const h = uuidHex(uuid);
+    return 'players/data/' + h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20) + '.dat';
+  };
+  // 把 UUID / DataVersion 写进玩家标签（文件里没有的话客户端认不出来是谁）
+  async function stampPlayer(bytes, uuid) {
+    const obj = NBT.parse(await NBT.inflate(bytes, 'gzip'));
+    obj.UUID = uuid;
+    obj.DataVersion = DATA_VERSION;
+    return NBT.deflate(NBT.write(obj), 'gzip');
   }
 
   // -------------------------------------------------------------------------
@@ -271,7 +303,20 @@ const SaveExport = (() => {
     buildStates();
     const res = await RoomExport.build(world, progress);
     res.files.delete('world.json'); // 房间服务用的标记，原版世界不认识
-    res.files.set('level.dat', await levelDat(world, res.info));
+    const uuid = new Int32Array(4);
+    crypto.getRandomValues(uuid);
+    res.files.set('level.dat', await levelDat(world, res.info, uuid));
+    // 世界生成设置写两份：原版 26.x 从 world/data 读，本游戏的导入（anvil.js）从维度目录读
+    const wgs = await worldGenSettings(world);
+    res.files.set('data/minecraft/world_gen_settings.dat', wgs);
+    res.files.set('dimensions/minecraft/overworld/data/minecraft/world_gen_settings.dat', wgs);
+    // 玩家：26.x 的 players/data/<uuid>.dat，另外留一份老的根目录 player.dat（老版本/工具认它）
+    const pl = res.files.get('player.dat');
+    if (pl) {
+      const stamped = await stampPlayer(pl, uuid);
+      res.files.set(playerPath(uuid), stamped);
+      res.files.set('player.dat', stamped);
+    }
     progress && progress(1, '打包中…');
     return res;
   }
