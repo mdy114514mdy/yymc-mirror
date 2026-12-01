@@ -919933,6 +919933,67 @@ const VanillaImport = (() => {
   }
 
   // ---- the whole import ----
+  // ---- 玩家数据（26.x: players/data/<uuid>.dat；老存档: player.dat）----
+  // 原版坐标里 y 是世界坐标，本游戏是 0..HEIGHT（差一个 MIN_Y）
+  async function __importPlayer(entries, D) {
+    let path = null;
+    const uuid = D && D.singleplayer_uuid;
+    if (uuid && uuid.length === 4) {
+      const h = [...uuid].map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+      const guess = 'players/data/' + h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20) + '.dat';
+      if (entries.has(guess)) path = guess;
+    }
+    if (!path) {
+      for (const p of entries.keys()) {
+        if (/^players\/data\/[0-9a-fA-F-]{36}\.dat$/.test(p)) {
+          path = p;
+          break;
+        }
+      }
+    }
+    if (!path && entries.has('player.dat')) path = 'player.dat';
+    if (!path) return null;
+    let P = null;
+    try {
+      P = await readNbt(entries, path);
+    } catch (e) {
+      return null;
+    }
+    P = P && (P.Data && P.Data.Pos ? P.Data : P);
+    if (!P || !P.Pos) return null;
+    const inv = new Array(41).fill(null);
+    for (const it of P.Inventory || []) {
+      let s = null;
+      try {
+        s = stackOf(it);
+      } catch (e) {}
+      if (s && it.Slot >= 0 && it.Slot < 41) inv[it.Slot] = s;
+    }
+    const eq = P.equipment || {};
+    ['head', 'chest', 'legs', 'feet', 'offhand'].forEach((k, i) => {
+      if (!eq[k]) return;
+      let s = null;
+      try {
+        s = stackOf(eq[k]);
+      } catch (e) {}
+      if (s) inv[36 + i] = s;
+    });
+    const rot = P.Rotation || [0, 0];
+    return {
+      pos: [P.Pos[0], P.Pos[1] - MIN_Y, P.Pos[2]],
+      yaw: Math.PI - (rot[0] || 0) * Math.PI / 180,
+      pitch: -(rot[1] || 0) * Math.PI / 180,
+      health: typeof P.Health === 'number' ? P.Health : 20,
+      food: typeof P.foodLevel === 'number' ? P.foodLevel : 20,
+      sat: typeof P.foodSaturationLevel === 'number' ? P.foodSaturationLevel : 5,
+      xp: P.XpTotal | 0,
+      inv,
+      sel: P.SelectedItemSlot | 0,
+      flying: false,
+      effects: (P.active_effects || []).map(e => [String(e.id).replace(/^minecraft:/, ''), e.amplifier | 0, e.duration | 0, e.ambient ? 1 : 0]),
+      absorption: typeof P.AbsorptionAmount === 'number' ? P.AbsorptionAmount : 0
+    };
+  }
   async function run(game, files, progress) {
     var _ref4, _ref5, _D$GameType, _ref6, _D$DayTime, _peaceful$easy$normal, _D$Difficulty;
     const entries = await fromFileList(files);
@@ -920053,7 +920114,7 @@ const VanillaImport = (() => {
       created: Date.now(),
       lastPlayed: Date.now(),
       time: Number((_ref6 = (_D$DayTime = D.DayTime) !== null && _D$DayTime !== void 0 ? _D$DayTime : D.Time) !== null && _ref6 !== void 0 ? _ref6 : 1000n) || 1000,
-      player: null,
+      player: await __importPlayer(entries, D),
       hardcore: !!(D.hardcore || D.difficulty_settings && D.difficulty_settings.hardcore),
       difficulty: (_peaceful$easy$normal = {
         peaceful: 0,
