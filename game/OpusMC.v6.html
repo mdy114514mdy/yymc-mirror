@@ -920920,6 +920920,294 @@ const RoomExport = (() => {
 })();
 </script>
 <script>
+/* ==== js/saveexport.js ==== */
+'use strict';
+
+// ---------------------------------------------------------------------------
+// 存档导出：把一个存档变成原版 26.2 的世界文件夹，打包成 .zip 交给浏览器下载。
+//
+// 区块 → region、方块实体、实体、玩家的转换由 export.js 的 RoomExport 完成（开房间用的就是它）。
+// 这个模块只补它缺的三件东西：
+//   1) VSTATES —— 单文件版没有随包发 js/vstates_data.js，而转换要靠它把 [id, meta] 反查成原版方块状态。
+//      这里用游戏自己的正向映射（vanillaState(BLOCKS[id], meta)）现场重建这张表：
+//      扫一遍所有方块 × 16 个 meta，记下每个名字出现过的属性取值。约 0.3 秒，顺带把「开房间」也修好了。
+//   2) level.dat —— 原版世界必须有它。只有 region 和 player.dat 的包，电脑版打不开，
+//      本游戏的「导入原版存档」也认不出来（anvil.js 靠 level.dat 找世界根目录和种子）。
+//   3) zip —— 区段文件本身已经是 zlib，直接用 store（不压缩）打包，几十毫秒。
+//
+// 回灌：导出的 .zip 丢进「导入原版存档（.zip）」，走 anvil.js 那条老路即可。
+// ---------------------------------------------------------------------------
+const SaveExport = (() => {
+  const DATA_VERSION = 4903; // 26.2
+  const enc = new TextEncoder();
+
+  // -------------------------------------------------------------------------
+  // 1) 重建 VSTATES（RoomExport 需要的反向表：原版方块名 -> [属性, 默认值下标]）
+  // -------------------------------------------------------------------------
+  // 这个游戏里不是原版方块名的 key：烧着的熔炉在原版是 furnace[lit=true]
+  const PSEUDO = {
+    lit_furnace: 'furnace'
+  };
+
+  function buildStates() {
+    if (self.VSTATES) return;
+    const V = Object.create(null);
+    const props = new Map(); // name -> Map(prop -> Set(values))
+    for (let id = 1; id < BLOCKS.length; id++) {
+      const b = BLOCKS[id];
+      if (!b) continue;
+      for (let m = 0; m < 16; m++) {
+        let st = null;
+        try {
+          st = vanillaState(b, m, null);
+        } catch (e) {
+          continue;
+        }
+        if (!st || !st.key) continue;
+        const name = PSEUDO[st.key] || st.key;
+        let set = props.get(name);
+        if (!set) props.set(name, set = new Map());
+        const p = {
+          ...(st.p || {})
+        };
+        if (PSEUDO[st.key]) p.lit = 'true';
+        for (const k of Object.keys(p)) {
+          let vs = set.get(k);
+          if (!vs) set.set(k, vs = new Set());
+          vs.add(String(p[k]));
+        }
+      }
+    }
+    for (const [name, set] of props) {
+      const keys = [...set.keys()];
+      if (!keys.length) {
+        V[name] = 0; // 没有属性：就是这一个状态（statesOf 的特例）
+        continue;
+      }
+      V[name] = [keys.map(k => [k, [...set.get(k)]]), keys.map(() => 0)];
+    }
+    self.VSTATES = V;
+  }
+
+  // -------------------------------------------------------------------------
+  // 2) level.dat
+  // -------------------------------------------------------------------------
+  const dims = seed => ({
+    'minecraft:overworld': {
+      type: 'minecraft:overworld',
+      generator: {
+        type: 'minecraft:noise',
+        seed,
+        settings: 'minecraft:overworld',
+        biome_source: {
+          type: 'minecraft:multi_noise',
+          preset: 'minecraft:overworld'
+        }
+      }
+    },
+    'minecraft:the_nether': {
+      type: 'minecraft:the_nether',
+      generator: {
+        type: 'minecraft:noise',
+        seed,
+        settings: 'minecraft:nether',
+        biome_source: {
+          type: 'minecraft:multi_noise',
+          preset: 'minecraft:nether'
+        }
+      }
+    },
+    'minecraft:the_end': {
+      type: 'minecraft:the_end',
+      generator: {
+        type: 'minecraft:noise',
+        seed,
+        settings: 'minecraft:end',
+        biome_source: {
+          type: 'minecraft:the_end'
+        }
+      }
+    }
+  });
+  async function levelDat(meta, info) {
+    const seed = typeof meta.seed === 'bigint' ? meta.seed : BigInt(Math.trunc(meta.seed || 0));
+    const sp = info.spawn || [0, 64, 0];
+    const t = Math.max(0, Math.floor(meta.time || 0));
+    const data = {
+      DataVersion: DATA_VERSION,
+      version: 19133,
+      LevelName: String(meta.name || 'world').slice(0, 64),
+      GameType: meta.mode === 'creative' ? 1 : 0,
+      Difficulty: Math.max(0, Math.min(3, meta.difficulty | 0)),
+      DifficultyLocked: NBT.byte(0),
+      hardcore: NBT.byte(meta.hardcore ? 1 : 0),
+      allowCommands: NBT.byte(1),
+      initialized: NBT.byte(1),
+      Time: BigInt(t),
+      DayTime: BigInt(t),
+      LastPlayed: BigInt(Date.now()),
+      SpawnX: Math.floor(sp[0]),
+      SpawnY: Math.floor(sp[1]),
+      SpawnZ: Math.floor(sp[2]),
+      raining: NBT.byte(meta.weather ? 1 : 0),
+      rainTime: 12000,
+      thunderTime: 6000,
+      ServerBrands: ['yymc'],
+      DataPacks: {
+        Enabled: ['vanilla']
+      },
+      WorldGenSettings: {
+        seed,
+        generate_features: NBT.byte(1),
+        bonus_chest: NBT.byte(meta.bonus ? 1 : 0),
+        dimensions: dims(seed)
+      }
+    };
+    return NBT.deflate(NBT.write({
+      Data: data
+    }), 'gzip');
+  }
+
+  // -------------------------------------------------------------------------
+  // 3) zip（store，不压缩）
+  // -------------------------------------------------------------------------
+  let CRC = null;
+  function crc32(u8) {
+    if (!CRC) {
+      CRC = new Int32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ c >>> 1 : c >>> 1;
+        CRC[n] = c;
+      }
+    }
+    let c = -1;
+    for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xFF] ^ c >>> 8;
+    return (c ^ -1) >>> 0;
+  }
+  function dosTime(d) {
+    return {
+      t: d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1,
+      d: (d.getFullYear() - 1980) << 9 | d.getMonth() + 1 << 5 | d.getDate()
+    };
+  }
+  // files: Map(路径 -> Uint8Array)
+  function zip(files) {
+    const list = [];
+    let size = 0,
+      cd = 0;
+    for (const [path, data] of files) {
+      const name = enc.encode(path);
+      list.push({
+        name,
+        data
+      });
+      size += 30 + name.length + data.length;
+      cd += 46 + name.length;
+    }
+    const out = new Uint8Array(size + cd + 22),
+      dv = new DataView(out.buffer),
+      when = dosTime(new Date());
+    let o = 0;
+    const at = [];
+    for (const e of list) {
+      at.push(o);
+      dv.setUint32(o, 0x04034b50, true);
+      dv.setUint16(o + 4, 20, true);
+      dv.setUint16(o + 6, 0x0800, true); // UTF-8 文件名
+      dv.setUint16(o + 8, 0, true); // store
+      dv.setUint16(o + 10, when.t, true);
+      dv.setUint16(o + 12, when.d, true);
+      dv.setUint32(o + 14, crc32(e.data), true);
+      dv.setUint32(o + 18, e.data.length, true);
+      dv.setUint32(o + 22, e.data.length, true);
+      dv.setUint16(o + 26, e.name.length, true);
+      dv.setUint16(o + 28, 0, true);
+      out.set(e.name, o + 30);
+      out.set(e.data, o + 30 + e.name.length);
+      o += 30 + e.name.length + e.data.length;
+    }
+    const cdAt = o;
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      dv.setUint32(o, 0x02014b50, true);
+      dv.setUint16(o + 4, 20, true);
+      dv.setUint16(o + 6, 20, true);
+      dv.setUint16(o + 8, 0x0800, true);
+      dv.setUint16(o + 10, 0, true);
+      dv.setUint16(o + 12, when.t, true);
+      dv.setUint16(o + 14, when.d, true);
+      dv.setUint32(o + 16, crc32(e.data), true);
+      dv.setUint32(o + 20, e.data.length, true);
+      dv.setUint32(o + 24, e.data.length, true);
+      dv.setUint16(o + 28, e.name.length, true);
+      dv.setUint32(o + 42, at[i], true);
+      out.set(e.name, o + 46);
+      o += 46 + e.name.length;
+    }
+    dv.setUint32(o, 0x06054b50, true);
+    dv.setUint16(o + 8, list.length, true);
+    dv.setUint16(o + 10, list.length, true);
+    dv.setUint32(o + 12, o - cdAt, true);
+    dv.setUint32(o + 16, cdAt, true);
+    return out;
+  }
+
+  // 交给浏览器（手机上会走「存储到文件」）
+  function save(bytes, name) {
+    const blob = new Blob([bytes], {
+      type: 'application/zip'
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = String(name || 'world').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) + '.zip';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (e) {}
+    }, 60000);
+    return blob;
+  }
+
+  // -------------------------------------------------------------------------
+  // 4) 整包
+  // -------------------------------------------------------------------------
+  // progress(fraction, text)；返回 {files, info, stats, bytes}
+  async function build(world, progress) {
+    if (!world || !world.id) throw new Error('找不到这个世界');
+    if (world.gen !== 2) throw new Error('老版地形（gen 1）的存档不能导出成原版世界');
+    if (world.flat) throw new Error('超平坦存档暂时不能导出');
+    // 标题界面进得太快时数据库还停在 memory（open() 是异步的）：这里补一次，已经连上就直接返回
+    if (typeof DB !== 'undefined' && DB.backend !== 'idb' && typeof DB.open === 'function') {
+      try {
+        await DB.open();
+      } catch (e) {}
+    }
+    if (typeof DB === 'undefined' || DB.backend !== 'idb') throw new Error('浏览器没允许本地数据库（当前后端：' + (typeof DB !== 'undefined' ? DB.backend : '无') + '），读不到区块数据');
+    progress && progress(0.01, '准备方块数据…');
+    buildStates();
+    const res = await RoomExport.build(world, progress);
+    res.files.delete('world.json'); // 房间服务用的标记，原版世界不认识
+    res.files.set('level.dat', await levelDat(world, res.info));
+    progress && progress(1, '打包中…');
+    return res;
+  }
+
+  return {
+    build,
+    zip,
+    save,
+    levelDat,
+    buildStates
+  };
+})();
+</script>
+<script>
 /* ==== js/screens.js ==== */
 'use strict';
 
@@ -921592,8 +921880,10 @@ class EditWorldScreen extends MenuScreen {
       y: 125,
       w: 200,
       h: 20,
-      label: '进行备份',
-      ...no
+      label: this.busy ? '导出中…' : '导出存档（.zip）',
+      enabled: !this.busy,
+      tip: ['把这个世界打包成原版 26.2 存档 .zip', '电脑版可以直接打开；也能用「导入原版存档」回灌'],
+      onClick: () => this.exportNow()
     }, {
       x: cx - 100,
       y: 149,
@@ -921636,6 +921926,34 @@ class EditWorldScreen extends MenuScreen {
     await DB.putWorld(this.world);
     this.back();
   }
+  // 导出成原版 26.2 存档 .zip（js/saveexport.js）：转换在后台按 40 ms 让出一次，界面照常刷新
+  async exportNow() {
+    if (this.busy) return;
+    const ui = this.game.ui;
+    this.busy = true;
+    this.progress = 0;
+    this.progressText = '准备中…';
+    this.layout();
+    const t0 = performance.now();
+    try {
+      const res = await SaveExport.build(this.world, (f, t) => {
+        this.progress = f;
+        this.progressText = t;
+      });
+      this.progressText = '打包中…';
+      const blob = SaveExport.save(SaveExport.zip(res.files), this.world.name);
+      const mb = blob.size / 1048576,
+        secs = (performance.now() - t0) / 1000;
+      ui.toast('导出完成', mb.toFixed(1) + ' MB · ' + res.stats.chunks + ' 区块 · ' + secs.toFixed(1) + ' 秒');
+    } catch (e) {
+      ui.toast('导出失败', String(e && e.message || e).slice(0, 70));
+    } finally {
+      this.busy = false;
+      this.progress = 0;
+      this.progressText = '';
+      this.layout();
+    }
+  }
   back() {
     this.game.ui.hideInput();
     this.game.ui.open(this.parent);
@@ -921643,6 +921961,16 @@ class EditWorldScreen extends MenuScreen {
   drawExtra(ui) {
     Font.draw(ui.ctx, '世界名称', this.field.x, 40, '#A0A0A0');
     ui.nine('text_field_hl', this.field.x, this.field.y, this.field.w, this.field.h, 1);
+    if (this.busy) {
+      const x = this.field.x,
+        y = this.field.y + 40,
+        w = this.field.w;
+      Font.draw(ui.ctx, this.progressText || '导出中…', x, y - 11, '#93A08D');
+      ui.ctx.fillStyle = '#1a201b';
+      ui.ctx.fillRect(x, y, w, 5);
+      ui.ctx.fillStyle = '#5b8c3a';
+      ui.ctx.fillRect(x, y, Math.round(w * Math.max(0, Math.min(1, this.progress || 0))), 5);
+    }
   }
   onEsc() {
     this.back();
