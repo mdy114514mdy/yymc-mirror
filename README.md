@@ -36,7 +36,7 @@ Minecraft Java 26.2 内容的网页版（OpusMC，作者 B 站 UP「土豆味小
 
 拿到之后两条路都通：
 
-- **回灌本游戏**：主菜单 →「导入原版存档（.zip）」直接选它（实测逐格一致，见下）
+- **回灌本游戏**：主菜单 →「导入原版存档（.zip）」直接选它。**位置、背包、血量、饥饿、经验、药水效果都会恢复**（2026-12-01 补的 `tools/patch_player_import.py`：读 `players/data/<uuid>.dat` 或根目录 `player.dat`，`player: null` 那行改成真的读）；区块逐格一致（见下）
 - **进电脑版**：解压进 `.minecraft/saves/`，26.2 客户端/服务端都能直接打开（已用 26.2 官方服务端实测，见下）
 
 实现分三块，都在 `tools/saveexport.js`：
