@@ -921304,8 +921304,198 @@ const SaveExport = (() => {
     return res;
   }
 
+  // -------------------------------------------------------------------------
+  // 5) 本站存档（原样备份）：数据库里的世界记录 + 区块，导入时原封写回。
+  //    不转换、不补块——缺口由游戏自己的生成器在玩的时候实时补，行为和原存档一致。
+  // -------------------------------------------------------------------------
+  const RAWDIMS = ['overworld', 'nether', 'end'];
+  const dimId = (id, dim) => dim === 'overworld' ? id : id + '~' + dim;
+
+  async function ensureDb() {
+    if (typeof DB !== 'undefined' && DB.backend !== 'idb' && typeof DB.open === 'function') {
+      try {
+        await DB.open();
+      } catch (e) {}
+    }
+    if (typeof DB === 'undefined' || DB.backend !== 'idb') throw new Error('浏览器没允许本地数据库（当前后端：' + (typeof DB !== 'undefined' ? DB.backend : '无') + '），读不到存档');
+  }
+
+  // 一个区块：u32 字节数 + b、m、w 三段
+  function packChunk(rec) {
+    const b = rec.b || new Uint16Array(0),
+      m = rec.m || new Uint16Array(0),
+      w = rec.w || new Uint32Array(0);
+    const out = new Uint8Array(12 + b.byteLength + m.byteLength + w.byteLength),
+      dv = new DataView(out.buffer);
+    let o = 0;
+    dv.setUint32(o, b.byteLength, true);
+    out.set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength), o + 4);
+    o += 4 + b.byteLength;
+    dv.setUint32(o, m.byteLength, true);
+    out.set(new Uint8Array(m.buffer, m.byteOffset, m.byteLength), o + 4);
+    o += 4 + m.byteLength;
+    dv.setUint32(o, w.byteLength, true);
+    out.set(new Uint8Array(w.buffer, w.byteOffset, w.byteLength), o + 4);
+    return out;
+  }
+  function unpackChunk(buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let o = 0;
+    const nb = dv.getUint32(o, true);
+    o += 4;
+    const b = new Uint16Array(buf.slice(o, o + nb).buffer);
+    o += nb;
+    const nm = dv.getUint32(o, true);
+    o += 4;
+    const m = new Uint16Array(buf.slice(o, o + nm).buffer);
+    o += nm;
+    const nw = dv.getUint32(o, true);
+    o += 4;
+    const rec = {
+      b,
+      m
+    };
+    if (nw) {
+      const w = new Uint32Array(buf.slice(o, o + nw).buffer);
+      if (w.length) rec.w = w;
+    }
+    return rec;
+  }
+
+  async function exportRaw(world, progress) {
+    if (!world || !world.id) throw new Error('找不到这个世界');
+    await ensureDb();
+    const files = new Map(),
+      counts = {};
+    let total = 0;
+    for (const dim of RAWDIMS) counts[dim] = (await DB.chunkKeys(dimId(world.id, dim))).size, total += counts[dim];
+    total = total || 1;
+    let done = 0;
+    for (const dim of RAWDIMS) {
+      const sid = dimId(world.id, dim);
+      for (const k of await DB.chunkKeys(sid)) {
+        const cx = Math.floor(k / 65536) - 32768,
+          cz = k % 65536 - 32768;
+        const rec = await DB.getChunk(sid, cx, cz);
+        if (!rec) continue;
+        files.set('chunks/' + dim + '/' + cx + '_' + cz + '.bin', packChunk(rec));
+        done++;
+        if (progress && done % 24 === 0) progress(0.05 + 0.9 * done / total, '正在打包区块 ' + done + ' / ' + total);
+      }
+    }
+    const meta = JSON.parse(JSON.stringify(world));
+    files.set('yymc-world.json', enc.encode(JSON.stringify({
+      format: 'yymc-world',
+      version: 1,
+      at: Date.now(),
+      chunks: counts,
+      meta
+    })));
+    progress && progress(1, '打包完成');
+    return {
+      files,
+      counts,
+      chunks: done
+    };
+  }
+
+  async function inflateRaw(data) {
+    const ds = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(ds).arrayBuffer());
+  }
+  async function unzip(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let eocd = -1;
+    for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd < 0) throw new Error('不是有效的 zip 文件');
+    let n = dv.getUint16(eocd + 10, true),
+      p = dv.getUint32(eocd + 16, true);
+    const out = new Map(),
+      td = new TextDecoder();
+    while (n-- > 0) {
+      if (dv.getUint32(p, true) !== 0x02014b50) break;
+      const method = dv.getUint16(p + 10, true),
+        csize = dv.getUint32(p + 20, true),
+        nlen = dv.getUint16(p + 28, true),
+        elen = dv.getUint16(p + 30, true),
+        clen = dv.getUint16(p + 32, true),
+        lho = dv.getUint32(p + 42, true);
+      const name = td.decode(bytes.subarray(p + 46, p + 46 + nlen));
+      p += 46 + nlen + elen + clen;
+      const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+      const data = bytes.subarray(start, start + csize);
+      out.set(name, method === 8 ? await inflateRaw(data) : data);
+    }
+    return out;
+  }
+
+  async function restoreRaw(entries, progress) {
+    await ensureDb();
+    const manifest = JSON.parse(new TextDecoder().decode(entries.get('yymc-world.json')));
+    if (!manifest || manifest.format !== 'yymc-world') throw new Error('不是本站导出的存档');
+    const meta = manifest.meta || {},
+      id = 'w' + Date.now().toString(36);
+    meta.id = id;
+    meta.name = (meta.name ? String(meta.name).replace(/（导入）$/, '') : '世界') + '（导入）';
+    meta.created = Date.now();
+    meta.lastPlayed = Date.now();
+    const stats = {
+      chunks: 0,
+      perDim: {}
+    };
+    const total = entries.size - 1 || 1;
+    let done = 0;
+    for (const dim of RAWDIMS) {
+      const sid = dimId(id, dim);
+      let batch = [];
+      for (const [p, data] of entries) {
+        const m = /^chunks\/([a-z]+)\/(-?\d+)_(-?\d+)\.bin$/.exec(p);
+        if (!m || m[1] !== dim) continue;
+        batch.push([+m[2], +m[3], unpackChunk(data)]);
+        stats.chunks++;
+        stats.perDim[dim] = (stats.perDim[dim] || 0) + 1;
+        if (batch.length >= 64) {
+          await DB.putChunks(sid, batch);
+          batch = [];
+        }
+        done++;
+        if (progress && done % 24 === 0) progress(0.05 + 0.9 * done / total, '正在写入区块 ' + done + ' / ' + total);
+      }
+      if (batch.length) await DB.putChunks(sid, batch);
+    }
+    await DB.putWorld(meta);
+    progress && progress(1, '完成');
+    return {
+      meta,
+      stats
+    };
+  }
+
+  // 导入入口：先看是不是本站存档（有 yymc-world.json），不是就走原版导入
+  async function importAny(game, files, progress) {
+    const list = [...files];
+    if (list.length === 1 && /\.zip$/i.test(list[0].name)) {
+      try {
+        const entries = await unzip(new Uint8Array(await list[0].arrayBuffer()));
+        if (entries.has('yymc-world.json')) return await restoreRaw(entries, progress);
+      } catch (e) {
+        if (/不是本站导出的存档/.test(String(e && e.message))) throw e;
+        // 不是 zip 或读不出来：交给原版导入去报它自己的错
+      }
+    }
+    return await VanillaImport.run(game, list, progress);
+  }
+
   return {
     build,
+    exportRaw,
+    importAny,
+    unzip,
     zip,
     save,
     levelDat,
@@ -921332,7 +921522,7 @@ class ImportScreen extends MenuScreen {
     this.stats = null;
     this.result = null;
     this.error = null;
-    VanillaImport.run(game, files, (p, s) => {
+    SaveExport.importAny(game, files, (p, s) => {
       this.p = p;
       this.stats = s;
     }).then(r => {
@@ -921995,8 +922185,10 @@ class EditWorldScreen extends MenuScreen {
       y: 149,
       w: 200,
       h: 20,
-      label: '打开备份文件夹',
-      ...no
+      label: this.busy ? '导出中…' : '导出·本站（.zip）',
+      enabled: !this.busy,
+      tip: ['原样打包数据库里的存档，不做任何转换', '导入后缺口由游戏自己实时生成，和原存档一致'],
+      onClick: () => this.exportRawNow()
     }, {
       x: cx - 100,
       y: 173,
@@ -922051,6 +922243,31 @@ class EditWorldScreen extends MenuScreen {
       const mb = blob.size / 1048576,
         secs = (performance.now() - t0) / 1000;
       ui.toast('导出完成', mb.toFixed(1) + ' MB · ' + res.stats.chunks + ' 区块 · ' + secs.toFixed(1) + ' 秒');
+    } catch (e) {
+      ui.toast('导出失败', String(e && e.message || e).slice(0, 70));
+    } finally {
+      this.busy = false;
+      this.progress = 0;
+      this.progressText = '';
+      this.layout();
+    }
+  }
+  // 导出「本站存档」：数据库原样打包，导入时原封写回（不转换、不补块）
+  async exportRawNow() {
+    if (this.busy) return;
+    const ui = this.game.ui;
+    this.busy = true;
+    this.progress = 0;
+    this.progressText = '准备中…';
+    this.layout();
+    const t0 = performance.now();
+    try {
+      const res = await SaveExport.exportRaw(this.world, (f, t) => {
+        this.progress = f;
+        this.progressText = t;
+      });
+      const blob = SaveExport.save(SaveExport.zip(res.files), this.world.name + '-本站');
+      ui.toast('已导出本站存档', (blob.size / 1048576).toFixed(1) + ' MB · ' + res.chunks + ' 区块 · ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒');
     } catch (e) {
       ui.toast('导出失败', String(e && e.message || e).slice(0, 70));
     } finally {
