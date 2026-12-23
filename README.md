@@ -97,18 +97,3 @@ python -m http.server 8099
 ## 版权
 
 游戏内容版权归原作者「土豆味小哲」；Minecraft 素材归 Mojang / Microsoft。这里只是把公开可访问的页面抓下来做技术存档。
-
-## 拿不到 WebGL2 时（2026-12-09 加的降级）
-
-启动时的上下文创建改成**四级参数回退**：`high-performance → default → conservative → 浏览器默认`，某一级被驱动拒绝就试下一级（有些虚拟机和老驱动会因为 `powerPreference` 或 `antialias` 直接返回 null）。
-
-四级全失败才报错，而且不再是一句「启动失败」，而是一块诊断面板：
-
-- 四组参数各自的结果（带浏览器抛的原话）
-- WebGL1 是否可用、它的 `GL_RENDERER`（能看出是真显卡还是 SwiftShader）
-- 按顺序的处理步骤（装驱动 / 开硬件加速 / `--ignore-gpu-blocklist --use-angle=d3d11` / 换 Supermicro-类内核 / 换系统）
-- **复制报告** 按钮，方便把整段贴出来定位
-
-实测：伪造第一组参数失败 → 自动落到 `default` 并进到标题画面；四组全伪造失败 → 面板出现，报告里四行都是「失败」，WebGL1 那行带出真实渲染器字符串。
-
-补丁：`python tools/patch_gl2_fallback.py`（幂等）。
