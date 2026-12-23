@@ -1022767,11 +1022767,15 @@ Game.prototype.capturePanorama = function (size = 512) {
       const name = String(this.name || '').trim();
       if (!/^[\p{L}\p{N}_-]{1,16}$/u.test(name)) { this.say('用户名需为 1–16 位中文、字母、数字、下划线或连字符', true); return; }
       this.busy = true; this.say('正在保存用户名…'); this.layout();
-      applyLocalAccount(name);
-      const g = this.game; g.ui.hideInput();
+      const g = this.game;
+      try { applyLocalAccount(name); } catch (e) { this.busy = false; this.say('保存用户名失败：' + (e && e.message || e), true); this.layout(); return; }
+      g.ui.hideInput();
       g.ui.message && g.ui.message('欢迎，' + name + '！', '#55FF55');
       const n = this.next; this.next = null;
-      if (typeof n === 'function') n(); else g.ui.open(new TitleScreen(g));
+      this.busy = false;
+      if (typeof n === 'function') { try { n(); } catch (e) { console.warn('p2p login next', e); } }
+      // 回访玩家没有上层回跳回调（或回调没切屏）时，必须自己回到标题，不能停在禁用的“正在保存”界面
+      if (g.ui.screen === this) g.ui.open(new TitleScreen(g));
     }
     drawExtra(ui) {
       const c = ui.ctx, cx = ui.w / 2, y = Math.max(118, Math.floor(ui.h / 2 - 46));
