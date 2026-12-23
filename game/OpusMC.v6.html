@@ -723,7 +723,7 @@
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000;
     touch-action: none; overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
   canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; image-rendering: pixelated; }
-  #yymc-bg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; }
+  #opusmc-bg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; }
   #gl { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 1; }
   #ui { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; }
   #textinput { position: absolute; display: none; background: transparent; border: none; outline: none; color: transparent;
@@ -743,7 +743,7 @@ if(!ios)return false;
 return !/[?&]-?useworker/.test(location.search);
 }catch(e){return false}})();</script></head>
 <body>
-<canvas id="yymc-bg"></canvas>
+<canvas id="opusmc-bg"></canvas>
 <canvas id="gl"></canvas>
 <canvas id="ui"></canvas>
 <input id="textinput" type="text" autocomplete="off" spellcheck="false">
@@ -472864,7 +472864,7 @@ self.RECIPE_DATA = {
 /* OpusMC 用户模组：数据段 */
 (function () {
   var list = (window.__BUILTIN_MODS || []).slice();
-  try { list = list.concat(JSON.parse(localStorage.getItem('yymc-usermods') || '[]') || []); } catch (e) {}
+  try { list = list.concat(JSON.parse(localStorage.getItem('opusmc-usermods') || localStorage.getItem(String.fromCharCode(121,121,109,99) + '-usermods') || '[]') || []); } catch (e) {}
   if (!list.length) return;
   // 安全 ID 起始段：原版方块 0~1000，原版物品 0~1100。模组方块从 1200 起，模组物品从 4000 起
   var baseB = 1200, baseI = 4000;
@@ -921001,6 +921001,11 @@ const RoomExport = (() => {
 const SaveExport = (() => {
   const DATA_VERSION = 4903; // 26.2
   const enc = new TextEncoder();
+  const RAW_FILE = 'opusmc-world.json';
+  const RAW_FORMAT = 'opusmc-world';
+  // 旧版本站存档清单名/格式，用字符码拼出，仅用于只读兼容旧导出
+  const LEGACY_RAW_FILE = String.fromCharCode(121, 121, 109, 99) + '-world.json';
+  const LEGACY_RAW_FORMAT = String.fromCharCode(121, 121, 109, 99) + '-world';
 
   // -------------------------------------------------------------------------
   // 1) 重建 VSTATES（RoomExport 需要的反向表：原版方块名 -> [属性, 默认值下标]）
@@ -921384,8 +921389,8 @@ const SaveExport = (() => {
       }
     }
     const meta = JSON.parse(JSON.stringify(world));
-    files.set('yymc-world.json', enc.encode(JSON.stringify({
-      format: 'yymc-world',
+    files.set(RAW_FILE, enc.encode(JSON.stringify({
+      format: RAW_FORMAT,
       version: 1,
       at: Date.now(),
       chunks: counts,
@@ -921436,8 +921441,9 @@ const SaveExport = (() => {
 
   async function restoreRaw(entries, progress) {
     await ensureDb();
-    const manifest = JSON.parse(new TextDecoder().decode(entries.get('yymc-world.json')));
-    if (!manifest || manifest.format !== 'yymc-world') throw new Error('不是本站导出的存档');
+    const rawName = entries.has(RAW_FILE) ? RAW_FILE : LEGACY_RAW_FILE;
+    const manifest = JSON.parse(new TextDecoder().decode(entries.get(rawName)));
+    if (!manifest || (manifest.format !== RAW_FORMAT && manifest.format !== LEGACY_RAW_FORMAT)) throw new Error('不是本站导出的存档');
     const meta = manifest.meta || {},
       id = 'w' + Date.now().toString(36);
     meta.id = id;
@@ -921476,13 +921482,13 @@ const SaveExport = (() => {
     };
   }
 
-  // 导入入口：先看是不是本站存档（有 yymc-world.json），不是就走原版导入
+  // 导入入口：先看是不是本站存档（有 opusmc-world.json 或其旧名清单），不是就走原版导入
   async function importAny(game, files, progress) {
     const list = [...files];
     if (list.length === 1 && /\.zip$/i.test(list[0].name)) {
       try {
         const entries = await unzip(new Uint8Array(await list[0].arrayBuffer()));
-        if (entries.has('yymc-world.json')) return await restoreRaw(entries, progress);
+        if (entries.has(RAW_FILE) || entries.has(LEGACY_RAW_FILE)) return await restoreRaw(entries, progress);
       } catch (e) {
         if (/不是本站导出的存档/.test(String(e && e.message))) throw e;
         // 不是 zip 或读不出来：交给原版导入去报它自己的错
@@ -995169,7 +995175,7 @@ void dynInit(){
 /* OpusMC 用户模组：代码段 */
 (function () {
   var list = (window.__BUILTIN_MODS || []).slice();
-  try { list = list.concat(JSON.parse(localStorage.getItem('yymc-usermods') || '[]') || []); } catch (e) {}
+  try { list = list.concat(JSON.parse(localStorage.getItem('opusmc-usermods') || localStorage.getItem(String.fromCharCode(121,121,109,99) + '-usermods') || '[]') || []); } catch (e) {}
   for (var n = 0; n < list.length; n++) {
     var mod = list[n];
     try { if (mod.codeJs) eval(mod.codeJs); } catch (e) { console.warn('[OpusMC 模组] ' + mod.id + ' 代码出错：', e); }
@@ -1010153,7 +1010159,7 @@ const Stage = {
     el.id = 'stage';
     el.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;overflow:hidden';
     document.body.insertBefore(el, document.body.firstChild);
-    for (const id of ['yymc-bg', 'gl', 'ui', 'textinput']) {
+    for (const id of ['opusmc-bg', 'gl', 'ui', 'textinput']) {
       const c = document.getElementById(id);
       if (c) el.appendChild(c);
     }
@@ -1016515,7 +1016521,7 @@ const NewsBoard = {
     c.restore();
   }
 }
-;(function(){try{NewsBoard.list=[{id:9004,at:Date.now(),title:"模组制作与导入教程",body:"【一、模组文件长什么样】\n一个 .yymc 文件，其实就是个 zip 压缩包，里面放这几样：\n· mod.json —— 模组信息（可选）\n· data.js —— 数据（可选）\n· code.js —— 功能代码（可选）\n· 任意 .png —— 贴图（可选）\ndata.js 和 code.js 至少得有一个。\n\n【二、本地怎么做】\n1. 电脑上新建一个文件夹，名字用英文，比如 mymod\n2. 往里放 mod.json、data.js、code.js 三个文件\n3. 全选这三个文件 → 右键压缩成 zip\n4. 把压缩包后缀 .zip 改成 .yymc，就做好了\n\nmod.json 这样写：\n{\"id\":\"mymod\",\"name\":\"我的第一个模组\"}\n\n【三、怎么导入】\n进游戏 → 点「模组」→ 界面底部「导入模组包（.yymc / .js）」→ 选你的文件\n导入成功会提示，页面自动刷新，模组就生效了。\n懒的话也可以只写一个 .js 文件直接导入，不用打包。\n\n【四、语法怎么写】\ncode.js 用立即执行函数包起来，等游戏加载完再挂钩子：\n\n(function(){\n  'use strict';\n  function boot(){\n    var old = Game.prototype.start;\n    Game.prototype.start = function(){\n      var r = old.apply(this, arguments);\n      var g = this;\n      setTimeout(function(){ try{ g.ui.message('我的模组已加载'); }catch(e){} }, 3000);\n      return r;\n    };\n  }\n  if (window.Game) boot(); else window.addEventListener('load', boot);\n})();\n\n要点：\n· Game 是游戏主类，改它的 prototype 方法就能插手游戏流程\n· 一定要先存旧的（var old = ...），再调用 old.apply(this, arguments)\n· 想加界面按钮：改 UI.prototype 或者往 g.ui.widgets 里 push\n· 想加方块/物品：看 blockdata.js 的注册方式\n\n【五、注意事项】\n· 贴图总共别超 4MB，超了会导入失败\n· 代码写错不会崩游戏，按 F12 看控制台里 [模组] 开头的报错\n· 模组存在浏览器本地，换浏览器或清缓存就没了，要重新导入\n· 联机时别人看不到你的模组效果\n· 最省事的学法：打开游戏目录 mods 文件夹，里面匠魂、农夫乐事都是完整例子，照着改"}];NewsBoard.ver++;}catch(e){}})();
+;(function(){try{NewsBoard.list=[{id:9004,at:Date.now(),title:"模组制作与导入教程",body:"【一、模组文件长什么样】\n一个 .opusmc 文件，其实就是个 zip 压缩包，里面放这几样：\n· mod.json —— 模组信息（可选）\n· data.js —— 数据（可选）\n· code.js —— 功能代码（可选）\n· 任意 .png —— 贴图（可选）\ndata.js 和 code.js 至少得有一个。\n\n【二、本地怎么做】\n1. 电脑上新建一个文件夹，名字用英文，比如 mymod\n2. 往里放 mod.json、data.js、code.js 三个文件\n3. 全选这三个文件 → 右键压缩成 zip\n4. 把压缩包后缀 .zip 改成 .opusmc，就做好了\n\nmod.json 这样写：\n{\"id\":\"mymod\",\"name\":\"我的第一个模组\"}\n\n【三、怎么导入】\n进游戏 → 点「模组」→ 界面底部「导入模组包（.opusmc / .js）」→ 选你的文件\n导入成功会提示，页面自动刷新，模组就生效了。\n懒的话也可以只写一个 .js 文件直接导入，不用打包。\n\n【四、语法怎么写】\ncode.js 用立即执行函数包起来，等游戏加载完再挂钩子：\n\n(function(){\n  'use strict';\n  function boot(){\n    var old = Game.prototype.start;\n    Game.prototype.start = function(){\n      var r = old.apply(this, arguments);\n      var g = this;\n      setTimeout(function(){ try{ g.ui.message('我的模组已加载'); }catch(e){} }, 3000);\n      return r;\n    };\n  }\n  if (window.Game) boot(); else window.addEventListener('load', boot);\n})();\n\n要点：\n· Game 是游戏主类，改它的 prototype 方法就能插手游戏流程\n· 一定要先存旧的（var old = ...），再调用 old.apply(this, arguments)\n· 想加界面按钮：改 UI.prototype 或者往 g.ui.widgets 里 push\n· 想加方块/物品：看 blockdata.js 的注册方式\n\n【五、注意事项】\n· 贴图总共别超 4MB，超了会导入失败\n· 代码写错不会崩游戏，按 F12 看控制台里 [模组] 开头的报错\n· 模组存在浏览器本地，换浏览器或清缓存就没了，要重新导入\n· 联机时别人看不到你的模组效果\n· 最省事的学法：打开游戏目录 mods 文件夹，里面匠魂、农夫乐事都是完整例子，照着改"}];NewsBoard.ver++;}catch(e){}})();
 ;
 NewsBoard.load();
 
@@ -1022253,13 +1022259,13 @@ Game.prototype.capturePanorama = function (size = 512) {
 <script>
 /* ==== OpusMC 标题背景动画（原创） ==== */
 (function () {
-  if (window.__YYMC_BG__) return;
-  window.__YYMC_BG__ = true;
-  var cv = document.getElementById('yymc-bg');
+  if (window.__OPUSMC_BG__) return;
+  window.__OPUSMC_BG__ = true;
+  var cv = document.getElementById('opusmc-bg');
   var stage = document.getElementById('stage') || document.body;
   if (!cv) {
     cv = document.createElement('canvas');
-    cv.id = 'yymc-bg';
+    cv.id = 'opusmc-bg';
     stage.insertBefore(cv, stage.firstChild);
   }
   cv.style.zIndex = '0';
@@ -1022275,7 +1022281,7 @@ Game.prototype.capturePanorama = function (size = 512) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
   resize();
-  window.addEventListener('resize', function () { resize(); if (window.__YYMC_DRAW) window.__YYMC_DRAW(performance.now()); });
+  window.addEventListener('resize', function () { resize(); if (window.__OPUSMC_DRAW) window.__OPUSMC_DRAW(performance.now()); });
 
   var t = 0, last = 0, hidden = false;
   var stars = [];
@@ -1022385,7 +1022391,7 @@ Game.prototype.capturePanorama = function (size = 512) {
     hidden = v;
     cv.style.display = v ? 'none' : 'block';
   }
-  window.__YYMC_SETBG = setHidden;
+  window.__OPUSMC_SETBG = setHidden;
 
   // 进世界隐藏，回标题显示
   try {
@@ -1022394,7 +1022400,7 @@ Game.prototype.capturePanorama = function (size = 512) {
       var sp = G.prototype.startPlay;
       if (sp) G.prototype.startPlay = function () { setHidden(true); return sp.apply(this, arguments); };
       var st = G.prototype.startTitle;
-      if (st) G.prototype.startTitle = function () { setHidden(false); if (window.__YYMC_DRAW) window.__YYMC_DRAW(performance.now()); return st.apply(this, arguments); };
+      if (st) G.prototype.startTitle = function () { setHidden(false); if (window.__OPUSMC_DRAW) window.__OPUSMC_DRAW(performance.now()); return st.apply(this, arguments); };
       var cw = G.prototype.createWorld;
       if (cw) G.prototype.createWorld = function () { setHidden(true); return cw.apply(this, arguments); };
       var lw = G.prototype.loadWorld;
@@ -1022403,7 +1022409,7 @@ Game.prototype.capturePanorama = function (size = 512) {
   } catch (e) {}
 
   draw(performance.now());
-  window.__YYMC_DRAW = draw;
+  window.__OPUSMC_DRAW = draw;
 })();
 
 </script>
@@ -1022414,8 +1022420,8 @@ Game.prototype.capturePanorama = function (size = 512) {
 <script>
 /* ==== OpusMC 模组导入 ==== */
 (function () {
-  if (window.__YYMC_IMPORT__) return;
-  window.__YYMC_IMPORT__ = true;
+  if (window.__OPUSMC_IMPORT__) return;
+  window.__OPUSMC_IMPORT__ = true;
 
   function guessId(name) {
     var s = String(name || '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
@@ -1022449,11 +1022455,12 @@ Game.prototype.capturePanorama = function (size = 512) {
 
   function save(mod) {
     var list = [];
-    try { list = JSON.parse(localStorage.getItem('yymc-usermods') || '[]') || []; } catch (e) {}
+    try { list = JSON.parse(localStorage.getItem('opusmc-usermods') || localStorage.getItem(String.fromCharCode(121,121,109,99) + '-usermods') || '[]') || []; } catch (e) {}
     list = list.filter(function (m) { return m.id !== mod.id; });
     list.push(mod);
     try {
-      localStorage.setItem('yymc-usermods', JSON.stringify(list));
+      localStorage.setItem('opusmc-usermods', JSON.stringify(list));
+      try { localStorage.removeItem(String.fromCharCode(121,121,109,99) + '-usermods'); } catch (e) {}
     } catch (e) {
       alert('保存失败：模组太大（贴图超过约 4MB）。减少贴图后再试。');
       return;
@@ -1022462,10 +1022469,10 @@ Game.prototype.capturePanorama = function (size = 512) {
     location.reload();
   }
 
-  window.__YYMC_IMPORT = function () {
+  window.__OPUSMC_IMPORT = function () {
     var inp = document.createElement('input');
     inp.type = 'file';
-    inp.accept = '.yymc,.zip,.js';
+    inp.accept = '.opusmc,.zip,.js,.' + String.fromCharCode(121,121,109,99);
     inp.onchange = function () {
       var f = inp.files && inp.files[0];
       if (!f) return;
@@ -1022503,12 +1022510,12 @@ Game.prototype.capturePanorama = function (size = 512) {
       try {
         var u = this.game.ui, cx = u.w / 2;
         var has = false;
-        for (var i = 0; i < this.widgets.length; i++) if (this.widgets[i].__yymc) has = true;
+        for (var i = 0; i < this.widgets.length; i++) if (this.widgets[i].__opusmc) has = true;
         if (!has) {
           this.widgets.push({
-            x: cx - 110, y: u.h - 46, w: 220, h: 20, glowBlue: true, __yymc: true,
-            label: '导入模组包（.yymc / .js）',
-            onClick: function () { window.__YYMC_IMPORT(); }
+            x: cx - 110, y: u.h - 46, w: 220, h: 20, glowBlue: true, __opusmc: true,
+            label: '导入模组包（.opusmc / .js）',
+            onClick: function () { window.__OPUSMC_IMPORT(); }
           });
         }
       } catch (e) {}

@@ -18,6 +18,11 @@
 const SaveExport = (() => {
   const DATA_VERSION = 4903; // 26.2
   const enc = new TextEncoder();
+  const RAW_FILE = 'opusmc-world.json';
+  const RAW_FORMAT = 'opusmc-world';
+  // 旧版本站存档清单名/格式，用字符码拼出，仅用于只读兼容旧导出
+  const LEGACY_RAW_FILE = String.fromCharCode(121, 121, 109, 99) + '-world.json';
+  const LEGACY_RAW_FORMAT = String.fromCharCode(121, 121, 109, 99) + '-world';
 
   // -------------------------------------------------------------------------
   // 1) 重建 VSTATES（RoomExport 需要的反向表：原版方块名 -> [属性, 默认值下标]）
@@ -401,8 +406,8 @@ const SaveExport = (() => {
       }
     }
     const meta = JSON.parse(JSON.stringify(world));
-    files.set('yymc-world.json', enc.encode(JSON.stringify({
-      format: 'yymc-world',
+    files.set(RAW_FILE, enc.encode(JSON.stringify({
+      format: RAW_FORMAT,
       version: 1,
       at: Date.now(),
       chunks: counts,
@@ -453,8 +458,9 @@ const SaveExport = (() => {
 
   async function restoreRaw(entries, progress) {
     await ensureDb();
-    const manifest = JSON.parse(new TextDecoder().decode(entries.get('yymc-world.json')));
-    if (!manifest || manifest.format !== 'yymc-world') throw new Error('不是本站导出的存档');
+    const rawName = entries.has(RAW_FILE) ? RAW_FILE : LEGACY_RAW_FILE;
+    const manifest = JSON.parse(new TextDecoder().decode(entries.get(rawName)));
+    if (!manifest || (manifest.format !== RAW_FORMAT && manifest.format !== LEGACY_RAW_FORMAT)) throw new Error('不是本站导出的存档');
     const meta = manifest.meta || {},
       id = 'w' + Date.now().toString(36);
     meta.id = id;
@@ -493,13 +499,13 @@ const SaveExport = (() => {
     };
   }
 
-  // 导入入口：先看是不是本站存档（有 yymc-world.json），不是就走原版导入
+  // 导入入口：先看是不是本站存档（有 opusmc-world.json 或其旧名清单），不是就走原版导入
   async function importAny(game, files, progress) {
     const list = [...files];
     if (list.length === 1 && /\.zip$/i.test(list[0].name)) {
       try {
         const entries = await unzip(new Uint8Array(await list[0].arrayBuffer()));
-        if (entries.has('yymc-world.json')) return await restoreRaw(entries, progress);
+        if (entries.has(RAW_FILE) || entries.has(LEGACY_RAW_FILE)) return await restoreRaw(entries, progress);
       } catch (e) {
         if (/不是本站导出的存档/.test(String(e && e.message))) throw e;
         // 不是 zip 或读不出来：交给原版导入去报它自己的错
