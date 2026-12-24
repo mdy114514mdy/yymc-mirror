@@ -1022693,7 +1022693,7 @@ Game.prototype.capturePanorama = function (size = 512) {
   async function p2pApi(a, body) {
     const url = await resolveSignalUrl();
     // Cloudflare 等边缘线路偶尔丢掉首包/卡住：只读操作自动重试并加单次超时；send 不自动重发，避免重复信令。
-    const maxTries = (a === 'hello' || a === 'lobby' || a === 'poll') ? 3 : 1;
+    const maxTries = (a === 'hello' || a === 'lobby') ? 6 : a === 'poll' ? 3 : 1;
     let lastNet = null;
     for (let attempt = 0; attempt < maxTries; attempt++) {
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
