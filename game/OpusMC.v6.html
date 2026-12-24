@@ -1022625,24 +1022625,106 @@ Game.prototype.capturePanorama = function (size = 512) {
 (function () {
   'use strict';
   const DEFAULT_SIGNAL = 'https://si.mdy114514mdy.us.ci/signal.php';
+  // 信令地址指针：每次启动页面重新拉取（带时间戳绕过 Pages 缓存），以后换信令主机只改这个文本文件。
+  const SERVER_POINTER = 'https://mdy114514mdy.us.ci/yymc-mirror/serverip.txt';
+  const POINTER_TIMEOUT_MS = 8000;
   const rndHex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
-  function signalUrl() {
+  const p2pSignal = { url: '', source: 'pending', error: '', pointer: SERVER_POINTER };
+  let p2pSignalPromise = null;
+  // 显式调试入口：?p2p=、window.OPUSMC_P2P_SERVER、localStorage['opusmc-p2p-server'] 优先于 serverip.txt。
+  function explicitSignalUrl() {
     const q = new URLSearchParams(location.search).get('p2p');
     if (q) return q;
     if (window.OPUSMC_P2P_SERVER) return window.OPUSMC_P2P_SERVER;
     try { const v = localStorage.getItem('opusmc-p2p-server'); if (v) return v; } catch (e) {}
-    return DEFAULT_SIGNAL;
+    return '';
+  }
+  function normalizeSignalUrl(raw) {
+    let s = String(raw == null ? '' : raw).replace(/^\uFEFF/, '').trim();
+    if (!s) throw new Error('serverip.txt 没有可用地址');
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+    let u;
+    try { u = new URL(s); } catch (e) { throw new Error('serverip.txt 地址格式不对'); }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('serverip.txt 仅支持 http(s) 地址');
+    if (!u.hostname) throw new Error('serverip.txt 缺少主机名');
+    if (u.pathname === '' || u.pathname === '/') u.pathname = '/signal.php';
+    return u.href;
+  }
+  async function fetchSignalPointer() {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), POINTER_TIMEOUT_MS) : null;
+    try {
+      const url = SERVER_POINTER + (SERVER_POINTER.indexOf('?') >= 0 ? '&' : '?') + '_=' + Date.now();
+      const r = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined, headers: { Accept: 'text/plain' } });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const text = await r.text();
+      let line = '';
+      for (const rawLine of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+        const t = rawLine.trim();
+        if (!t || t.charAt(0) === '#') continue;
+        line = t; break;
+      }
+      if (!line) throw new Error('serverip.txt 没有可用地址');
+      return normalizeSignalUrl(line);
+    } catch (e) {
+      throw new Error(e && e.name === 'AbortError' ? '读取超时' : (e && e.message || String(e)));
+    } finally { if (timer) clearTimeout(timer); }
+  }
+  async function loadSignalUrl() {
+    const override = explicitSignalUrl();
+    if (override) { p2pSignal.url = override; p2pSignal.source = 'override'; p2pSignal.error = ''; return override; }
+    let last = '';
+    try { last = localStorage.getItem('opusmc-p2p-last') || ''; } catch (e) {}
+    try {
+      const url = await fetchSignalPointer();
+      p2pSignal.url = url; p2pSignal.source = 'pointer'; p2pSignal.error = '';
+      try { localStorage.setItem('opusmc-p2p-last', url); } catch (e) {}
+      return url;
+    } catch (e) {
+      const fallback = last || DEFAULT_SIGNAL;
+      p2pSignal.url = fallback; p2pSignal.source = last ? 'last' : 'default'; p2pSignal.error = e.message || String(e);
+      return fallback;
+    }
+  }
+  function resolveSignalUrl() {
+    if (!p2pSignalPromise) p2pSignalPromise = loadSignalUrl();
+    return p2pSignalPromise;
   }
   async function p2pApi(a, body) {
-    let r;
-    try {
-      r = await fetch(signalUrl(), { method: 'POST', body: JSON.stringify(Object.assign({ a }, body || {})), cache: 'no-store' });
-    } catch (e) { throw new Error('连不上联机信令服务器：' + e.message); }
-    let j;
-    try { j = JSON.parse(await r.text()); } catch (e) { throw new Error('信令服务器返回异常（HTTP ' + r.status + '）'); }
-    if (!r.ok || !j || j.error) { const err = new Error(j && j.error || '信令服务器错误 HTTP ' + r.status); err.status = r.status; throw err; }
-    return j;
+    const url = await resolveSignalUrl();
+    // Cloudflare 等边缘线路偶尔丢掉首包/卡住：只读操作自动重试并加单次超时；send 不自动重发，避免重复信令。
+    const maxTries = (a === 'hello' || a === 'lobby' || a === 'poll') ? 3 : 1;
+    let lastNet = null;
+    for (let attempt = 0; attempt < maxTries; attempt++) {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), a === 'send' ? 9000 : 6000) : null;
+      let r, text;
+      try {
+        r = await fetch(url, { method: 'POST', body: JSON.stringify(Object.assign({ a }, body || {})), cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+        text = await r.text();
+      } catch (e) {
+        if (timer) clearTimeout(timer);
+        lastNet = e && e.name === 'AbortError' ? new Error('请求超时') : e;
+        if (attempt + 1 < maxTries) { await new Promise(done => setTimeout(done, 250 * (attempt + 1))); continue; }
+        let msg = '连不上联机信令服务器（' + url + '）：' + (lastNet && lastNet.message || lastNet);
+        if (p2pSignal.error) msg += '；serverip.txt 读取失败：' + p2pSignal.error;
+        throw new Error(msg);
+      }
+      if (timer) clearTimeout(timer);
+      let j;
+      try { j = JSON.parse(text); } catch (e) { throw new Error('信令服务器返回异常（HTTP ' + r.status + '）'); }
+      if (!r.ok || !j || j.error) {
+        const err = new Error(j && j.error || '信令服务器错误 HTTP ' + r.status);
+        err.status = r.status;
+        if ((r.status >= 500 || r.status === 429) && attempt + 1 < maxTries) { lastNet = err; await new Promise(done => setTimeout(done, 250 * (attempt + 1))); continue; }
+        throw err;
+      }
+      return j;
+    }
+    throw lastNet || new Error('信令请求失败');
   }
+  // 页面一启动就读取 serverip.txt；hello/lobby/poll/send 共用同一个结果，本次会话不重复拉取。
+  resolveSignalUrl();
   const p2pUserName = () => {
     try { return String(localStorage.getItem('opusmc-p2p-name') || '') || (typeof Account !== 'undefined' && Account.loggedIn && Account.name || ''); } catch (e) { return ''; }
   };
@@ -1022714,7 +1022796,8 @@ Game.prototype.capturePanorama = function (size = 512) {
     }
     _sendBye() {
       if (!this.sid) return;
-      try { fetch(signalUrl(), { method: 'POST', body: JSON.stringify({ a: 'send', sid: this.sid, auth: this.auth, msgs: [{ t: 'bye' }] }), keepalive: true }).catch(() => {}); } catch (e) {}
+      const url = p2pSignal.url || DEFAULT_SIGNAL;
+      try { fetch(url, { method: 'POST', body: JSON.stringify({ a: 'send', sid: this.sid, auth: this.auth, msgs: [{ t: 'bye' }] }), keepalive: true }).catch(() => {}); } catch (e) {}
       this.sid = null;
     }
     close() {
@@ -1022782,8 +1022865,11 @@ Game.prototype.capturePanorama = function (size = 512) {
       Font.center(c, '原识别码登录 / 离线登录已由本服用户名取代', cx, y - 34, '#FFFFFF');
       Font.center(c, '进入后：标题页「多人游戏」查看在线房间；房主在世界暂停菜单「开房间」', cx, y - 18, '#A0A0A0');
       this.drawFields(ui);
-      const p = signalUrl();
-      Font.center(c, fitText('信令服务器：' + p, ui.w - 12), cx, ui.h - 18, '#707070');
+      const srcText = p2pSignal.source === 'pointer' ? '（serverip.txt）' : p2pSignal.source === 'override' ? '（调试指定）' : p2pSignal.source === 'pending' ? '' : '（回退地址）';
+      const line = p2pSignal.url ? '信令服务器：' + p2pSignal.url + srcText : '正在读取 serverip.txt…';
+      const color = p2pSignal.source === 'pointer' || p2pSignal.source === 'override' || p2pSignal.source === 'pending' ? '#707070' : '#C08040';
+      Font.center(c, fitText(line, ui.w - 12), cx, p2pSignal.error ? ui.h - 34 : ui.h - 18, color);
+      if (p2pSignal.error) Font.center(c, fitText('serverip.txt 读取失败：' + p2pSignal.error, ui.w - 12), cx, ui.h - 18, '#C08040');
     }
     onEsc() {}
   }
@@ -1022859,7 +1022945,6 @@ Game.prototype.capturePanorama = function (size = 512) {
     return r;
   };
 })();
-
 </script>
 </body>
 </html>

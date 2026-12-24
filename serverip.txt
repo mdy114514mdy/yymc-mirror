@@ -1,0 +1,4 @@
+# OpusMC 联机信令地址（serverip.txt）
+# 游戏每次启动都会重新读取本文件；换信令服务器时只改下面这一行的网址并提交即可。
+# 规则：第一个非空、非 # 开头的行生效；写完整 https://主机/路径/signal.php；只写 https://主机 会自动补 /signal.php。
+https://si.mdy114514mdy.us.ci/signal.php
