@@ -18,7 +18,7 @@
 
 `https://mdy114514mdy.us.ci/yymc-mirror/serverip.txt`
 
-文件是纯文本：忽略空行和 `#` 注释，取第一个有效行作为信令 URL；支持完整 `https://主机/路径/signal.php`，只写 `https://主机` 或 `主机` 会自动补 `https://` 与 `/signal.php`。一次页面会话只拉一次指针，后续 `hello/lobby/poll/send` 复用解析结果；读取失败时回退到上一次成功地址（`localStorage 'opusmc-p2p-last'`），再回退到内置默认地址，登录页底部会显示当前信令地址与来源/错误。换信令地址时只改 `serverip.txt`，不需要重新打包游戏或 EXE；GitHub Pages 提交后通常约 1 分钟生效。
+文件是纯文本：忽略空行和 `#` 注释，取第一个有效行作为信令 URL；支持完整 `https://主机/路径/signal.php`，只写 `https://主机` 或 `主机` 会自动补 `https://` 与 `/signal.php`。一次页面会话只拉一次指针（读取超时 15 秒），后续 `hello/lobby/poll/send` 复用解析结果；读取失败时回退到上一次成功地址（`localStorage 'opusmc-p2p-last'`），再回退到内置默认地址，登录页底部会显示当前信令地址与来源/错误。换信令地址时只改 `serverip.txt`，不需要重新打包游戏或 EXE；GitHub Pages 提交后通常约 1 分钟生效。
 
 显式调试覆盖（优先于 `serverip.txt`，仅用于本地测试）：查询参数 `?p2p=…`、`window.OPUSMC_P2P_SERVER`，或 `localStorage.setItem('opusmc-p2p-server','https://…/signal.php')`。例如：
 

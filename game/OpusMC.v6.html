@@ -1022627,7 +1022627,7 @@ Game.prototype.capturePanorama = function (size = 512) {
   const DEFAULT_SIGNAL = 'https://si.mdy114514mdy.us.ci/signal.php';
   // 信令地址指针：每次启动页面重新拉取（带时间戳绕过 Pages 缓存），以后换信令主机只改这个文本文件。
   const SERVER_POINTER = 'https://mdy114514mdy.us.ci/yymc-mirror/serverip.txt';
-  const POINTER_TIMEOUT_MS = 8000;
+  const POINTER_TIMEOUT_MS = 15000;
   const rndHex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
   const p2pSignal = { url: '', source: 'pending', error: '', pointer: SERVER_POINTER };
   let p2pSignalPromise = null;
