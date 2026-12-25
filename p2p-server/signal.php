@@ -4,9 +4,10 @@
 declare(strict_types=1);
 $CFG = [
     'ice_servers' => [['urls' => ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302', 'stun:stun.miwifi.com:3478']]],
-    'relay_only' => false, 'user_ttl' => 45, 'max_guests' => 3, 'poll_ms' => 350,
+    'relay_only' => false, 'user_ttl' => 90, 'max_guests' => 3, 'poll_ms' => 350,
 ];
 if (is_file(__DIR__ . '/config.php')) $CFG = array_replace($CFG, require __DIR__ . '/config.php');
+$CFG['user_ttl'] = max(90.0, (float)($CFG['user_ttl'] ?? 90)); // 抖动/CGNAT 轮询可能连超时好几次，离线判定别太短
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
@@ -29,7 +30,7 @@ if (!$fp || !flock($fp, LOCK_EX)) fail('state lock failed', 500);
 $rawState = stream_get_contents($fp);
 if (str_starts_with((string)$rawState, $pfx)) $rawState = substr($rawState, strlen($pfx));
 $st = json_decode((string)$rawState, true) ?: [];
-$st += ['users' => [], 'rooms' => [], 'mail' => []];
+$st += ['users' => [], 'rooms' => [], 'mail' => [], 'mseq' => []];
 $now = microtime(true);
 $ttl = (float)$CFG['user_ttl'];
 $maxGuests = (int)$CFG['max_guests'];
@@ -38,7 +39,11 @@ $rand = fn(int $n) => bin2hex(random_bytes($n));
 
 function pushMail(array &$st, string $uid, array $msg): void {
     if (!isset($st['mail'][$uid])) $st['mail'][$uid] = [];
-    if (count($st['mail'][$uid]) < 200) $st['mail'][$uid][] = $msg;
+    $seq = (int)($st['mseq'][$uid] ?? 0) + 1;
+    $st['mseq'][$uid] = $seq;
+    $msg['seq'] = $seq;
+    $st['mail'][$uid][] = $msg;
+    if (count($st['mail'][$uid]) > 512) $st['mail'][$uid] = array_values(array_slice($st['mail'][$uid], -512));
 }
 function persist($fp, string $pfx, array $st): void {
     ftruncate($fp, 0); rewind($fp); fwrite($fp, $pfx . json_encode($st, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)); fflush($fp); flock($fp, LOCK_UN); fclose($fp);
@@ -62,7 +67,7 @@ function leaveUser(array &$st, string $uid, bool $notify = true): void {
         }
         unset($r);
     }
-    unset($st['mail'][$uid], $st['users'][$uid]);
+    unset($st['mail'][$uid], $st['mseq'][$uid], $st['users'][$uid]);
 }
 // expire silent users / rooms before every action
 foreach ($st['users'] as $uid => $u) if ($now - (float)$u['last'] > $ttl) leaveUser($st, $uid);
@@ -92,8 +97,19 @@ $sid = (string)($req['sid'] ?? ''); $auth = (string)($req['auth'] ?? '');
 if (!isset($st['users'][$sid]) || !hash_equals($st['users'][$sid]['token'], $auth)) fail('会话已失效，请重新连接', 401);
 $st['users'][$sid]['last'] = $now;
 if ($a === 'poll') {
-    $msgs = $st['mail'][$sid] ?? []; $st['mail'][$sid] = [];
-    $reply = ['ok' => true, 'msgs' => $msgs];
+    if (array_key_exists('ack', $req)) {
+        // 新协议：消息在客户端确认前一直保留。poll 响应在丢包/超时后重试仍能拿到同一批消息（按 seq 去重）。
+        $ack = max(0, (int)$req['ack']);
+        if ($ack > 0 && !empty($st['mail'][$sid])) {
+            $st['mail'][$sid] = array_values(array_filter($st['mail'][$sid], fn($m) => (int)($m['seq'] ?? 0) > $ack));
+        }
+        $msgs = $st['mail'][$sid] ?? [];
+        $reply = ['ok' => true, 'msgs' => $msgs, 'ack' => $ack, 'last_seq' => (int)($st['mseq'][$sid] ?? 0)];
+    } else {
+        // 旧缓存页面没有 ack 字段：保持旧的取后即清空行为，避免旧客户端反复收到重复消息。
+        $msgs = $st['mail'][$sid] ?? []; $st['mail'][$sid] = [];
+        $reply = ['ok' => true, 'msgs' => $msgs];
+    }
 } else {
     $msgs = is_array($req['msgs'] ?? null) ? array_slice($req['msgs'], 0, 64) : [];
     if (strlen(json_encode($msgs)) > 200000) fail('message batch too large', 413);

@@ -8,7 +8,7 @@
 
 ## 配置
 
-默认已经写进 `signal.php` 顶部 `$CFG`，无需再传 `config.php`。默认 STUN：Cloudflare / Google / miwifi，`relayOnly=false`，玩家 45 秒无心跳视为离线，房主+3 访客，客户端轮询 350ms。
+默认已经写进 `signal.php` 顶部 `$CFG`，无需再传 `config.php`。默认 STUN：Cloudflare / Google / miwifi，`relayOnly=false`，玩家 90 秒无心跳视为离线，房主+3 访客，客户端轮询 350ms。
 
 可选：如想以后加 TURN，在相同目录放 `config.php` 返回 `['ice_servers'=>[...], 'relay_only'=>false]` 覆盖默认值即可；没有该文件完全不影响。
 
@@ -25,6 +25,8 @@
 `…/OpusMC.v6.html?p2p=https%3A%2F%2Fhost%2Fsignal.php`
 
 Cloudflare 免费节点在大陆直连时新建连接偶发超时/丢包，所以客户端对 `hello/lobby` 遇到网络错误、超时（单次 6 秒）或 429/5xx 时最多尝试 6 次，`poll` 最多 3 次；`send` 单次最多等 9 秒且不自动重发，避免重复信令。连接建立后会复用同一条 HTTP/2 连接，实测连续轮询多为 0.25–1.05 秒/次。
+
+**可靠投递（2026-12-25）**：`poll` 不再取后即清空。服务端给每条邮件递增 `seq`；新客户端 poll 带 `ack=已处理的最大 seq`，服务端只删除 `seq<=ack` 的消息，响应带 `msgs`/`ack`/`last_seq`。若轮询响应在丢包线路上超时丢失，客户端用同一个 `ack` 重试仍能拿到原消息，并按 `seq` 去重，不会丢 `peer/joined/signal` 导致 30 秒“连接超时：房主的网络可能不通”。旧缓存页面不传 `ack` 时仍按旧的取后清空处理。客户端把房主等待应答和访客等待握手都放宽到 60 秒。
 
 流程：打开后输入用户名 → 房主进入一个世界 → 暂停菜单「开房间」→ 其他人在标题页「多人游戏 · P2P 大厅」看到在线房间直接加入，也可输入邀请码。PHP 只转发几轮信令，之后 MC 联机数据走浏览器到浏览器的 WebRTC DataChannel。
 

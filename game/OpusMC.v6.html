@@ -1020636,7 +1020636,7 @@ class LocalHost {
     // (no answer within 30 s: let go)
     setTimeout(() => {
       if (this.peers.get(id) === p && !p.joined) this.dropPeer(id, '没连上（网络不通）');
-    }, 30000);
+    }, 60000);
   }
   dropPeer(id, why) {
     const p = this.peers.get(id);
@@ -1021125,7 +1021125,7 @@ class LocalGuest {
           pc.ondatachannel = ev => this.link.wire(ev.channel);
           setTimeout(() => {
             if (this.state === 'connecting') this.lost('连接超时：房主的网络可能不通');
-          }, 30000);
+          }, 60000);
         } else if (m.t === 'signal') this.link && this.link.signal(m.data, d => ws.send(JSON.stringify({
           t: 'signal',
           data: d
@@ -1022734,7 +1022734,7 @@ Game.prototype.capturePanorama = function (size = 512) {
     constructor() {
       this.readyState = 0;
       this.onopen = null; this.onmessage = null; this.onclose = null; this.onerror = null;
-      this._closed = false; this._out = []; this._timer = null; this._chain = Promise.resolve(); this._retry = 0;
+      this._closed = false; this._out = []; this._timer = null; this._chain = Promise.resolve(); this._retry = 0; this._lastSeq = 0;
       this._start();
     }
     async _start() {
@@ -1022773,11 +1022773,15 @@ Game.prototype.capturePanorama = function (size = 512) {
     async _loop() {
       while (!this._closed) {
         try {
-          const r = await p2pApi('poll', { sid: this.sid, auth: this.auth });
+          // ack=已处理的最后一条 seq：服务端只删除已确认消息，响应丢失后重试 poll 仍会拿到同一批（按 seq 去重）。
+          const r = await p2pApi('poll', { sid: this.sid, auth: this.auth, ack: this._lastSeq });
           this._retry = 0;
           for (const m of r.msgs || []) {
             if (this._closed) break;
+            const seq = m && Number.isInteger(m.seq) ? m.seq : 0;
+            if (seq && seq <= this._lastSeq) continue;
             try { this.onmessage && this.onmessage({ data: JSON.stringify(m) }); } catch (e) { console.warn('p2p signaling handler', e); }
+            if (seq > this._lastSeq) this._lastSeq = seq;
           }
         } catch (e) {
           this._retry++;
