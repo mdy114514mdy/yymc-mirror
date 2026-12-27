@@ -1022860,9 +1022860,12 @@ Game.prototype.capturePanorama = function (size = 512) {
       g.ui.message && g.ui.message('欢迎，' + name + '！', '#55FF55');
       const n = this.next; this.next = null;
       this.busy = false;
-      if (typeof n === 'function') { try { n(); } catch (e) { console.warn('p2p login next', e); } }
-      // 回访玩家没有上层回跳回调（或回调没切屏）时，必须自己回到标题，不能停在禁用的“正在保存”界面
-      if (g.ui.screen === this) g.ui.open(new TitleScreen(g));
+      const cont = () => {
+        if (typeof n === 'function') { try { n(); } catch (e) { console.warn('p2p login next', e); } }
+        if (g.ui.screen instanceof window.OpusCloudWizard) g.ui.open(new TitleScreen(g));
+      };
+      if (window.OpusCloudWizard) g.ui.open(new window.OpusCloudWizard(g, cont));
+      else cont();
     }
     drawExtra(ui) {
       const c = ui.ctx, cx = ui.w / 2, y = Math.max(118, Math.floor(ui.h / 2 - 46));
@@ -1022949,6 +1022952,568 @@ Game.prototype.capturePanorama = function (size = 512) {
     return r;
   };
 })();
+</script>
+<script id="opusmc-cloudsave-client">
+(() => {
+  'use strict';
+  // OpusMC 云存档客户端：存档码 + 密码（账户制），自动同步当前单机世界。
+  const BASE = 'https://save.mdy114514mdy.us.ci';
+  const AUTH_KEY = 'opusmc-cloud-auth-v1';
+  const CODE_RE = /^[A-Z0-9][A-Z0-9-]{6,22}[A-Z0-9]$/;
+  const te = new TextEncoder();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  const hexOf = b => { let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s; };
+  const b64url = bytes => {
+    let s = ''; const CH = 0x8000;
+    for (let i = 0; i < bytes.length; i += CH) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const normCode = v => String(v || '').trim().toUpperCase().replace(/\s+/g, '');
+  const cut = (t, w) => {
+    t = String(t == null ? '' : t);
+    if (Font.width(t) <= w) return t;
+    while (t.length && Font.width(t + '…') > w) t = t.slice(0, -1);
+    return t + '…';
+  };
+  const wrapLines = (text, maxW, maxLines = 3) => {
+    const out = [];
+    for (const raw of String(text || '').split('\n')) {
+      if (!raw) { out.push(''); continue; }
+      let line = '';
+      for (const ch of raw) {
+        if (line && Font.width(line + ch) > maxW) { out.push(line); line = ch; } else line += ch;
+      }
+      if (line) out.push(line);
+    }
+    return out.slice(0, maxLines);
+  };
+
+  function loadAuth() {
+    try {
+      const o = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null');
+      return o && typeof o.code === 'string' && typeof o.token === 'string' && o.token ? o : null;
+    } catch (e) { return null; }
+  }
+  function saveAuth(a) { try { localStorage.setItem(AUTH_KEY, JSON.stringify(a)); } catch (e) {} }
+  function patchAuth(p) { const a = loadAuth(); if (!a) return; saveAuth(Object.assign(a, p)); }
+  function clearAuth() { try { localStorage.removeItem(AUTH_KEY); } catch (e) {} }
+
+  async function fetchTimeout(url, opts, ms = 15000) {
+    const ac = new AbortController();
+    const t = setTimeout(() => { try { ac.abort(); } catch (e) {} }, ms);
+    try { return await fetch(url, Object.assign({}, opts, { signal: ac.signal })); }
+    finally { clearTimeout(t); }
+  }
+
+  async function api(path, body, token) {
+    let last = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = 'Bearer ' + token;
+        const res = await fetchTimeout(BASE + path, { method: 'POST', headers, body: JSON.stringify(body || {}) }, 7000);
+        const j = await res.json().catch(() => ({ ok: false, error: 'BAD_RESPONSE' }));
+        if (res.ok && j.ok !== false) return j;
+        const e = new Error(j.error || ('HTTP ' + res.status));
+        e.code = j.error || 'HTTP_ERROR'; e.detail = j.detail; e.httpStatus = res.status;
+        if (res.status >= 500 || res.status === 429) {
+          last = e;
+          await sleep(250 * (attempt + 1));
+          continue;
+        }
+        throw e;
+      } catch (e) {
+        if (e && e.httpStatus) throw e;
+        // fetchTimeout abort 抛 DOMException，其 code 是只读 getter，不能直接赋值，包成普通 Error
+        const ne = new Error(e && e.message || 'NETWORK');
+        ne.code = e && e.name === 'AbortError' ? 'NETWORK' : (e && typeof e.code === 'string' ? e.code : 'NETWORK');
+        last = ne;
+        await sleep(250 * (attempt + 1));
+      }
+    }
+    throw last || Object.assign(new Error('NETWORK'), { code: 'NETWORK' });
+  }
+
+  async function sha256Hex(data) {
+    const bytes = typeof data === 'string' ? te.encode(data) : data;
+    const d = await crypto.subtle.digest('SHA-256', bytes);
+    return hexOf(new Uint8Array(d));
+  }
+
+  async function authKeyFor(code, password) {
+    if (!crypto || !crypto.subtle) {
+      const e = new Error('WEBCRYPTO_REQUIRED'); e.code = 'WEBCRYPTO_REQUIRED'; throw e;
+    }
+    const slot = await sha256Hex('opusmc-v1:' + code);
+    const key = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: te.encode(slot), iterations: 100000, hash: 'SHA-256' }, key, 256);
+    return b64url(new Uint8Array(bits));
+  }
+
+  function friendly(e) {
+    if (!e) return '未知错误';
+    switch (e.code || e.message) {
+      case 'INVALID_CODE': return '存档码格式不对（8–24 位字母/数字/-）';
+      case 'BAD_PASSWORD': return '密码不正确，请重试';
+      case 'CODE_EXISTS': return '这个存档码已被占用，请返回换一个';
+      case 'CODE_NOT_FOUND': return '这个存档码不存在';
+      case 'INVALID_AUTHKEY': return '密码格式不符合要求';
+      case 'TOO_LARGE': return '存档超过云端大小上限（50MB）';
+      case 'INVALID_SIZE': return '存档大小异常';
+      case 'CONFLICT': return '云端刚被其他设备更新，请稍后再试';
+      case 'NO_TOKEN': case 'BAD_TOKEN': case 'TOKEN_EXPIRED': case 'TOKEN_STALE':
+        return '云存档登录已过期，下次进入时请重新输入密码';
+      case 'ABORT_ERR': case 'NETWORK': return '连接云存档服务器超时，请检查网络后重试';
+      case 'WEBCRYPTO_REQUIRED': return '当前环境不支持加密（请用 https 或本机回环地址打开）';
+      case 'SIZE_MISMATCH': return '云端存档校验失败，请重试';
+      case 'UPLOAD_MISSING': return '上传未完成，请稍后重试';
+      default: return '云存档操作失败：' + String(e.message || e).slice(0, 40);
+    }
+  }
+
+  // 预热 Cloudflare 新连接：免费橙云首次连接偶发超时，先发一个不影响业务的健康请求。
+  try { fetchTimeout(BASE + '/', { cache: 'no-store' }, 8000).catch(() => {}); } catch (e) {}
+
+  // 停用旧官方云存档（原后端已经下线），避免旧钩子每 10 分钟报错/提示。
+  try {
+    if (typeof CloudSave !== 'undefined') {
+      CloudSave.sync = async () => ({ skipped: true });
+      CloudSave.list = async () => [];
+      CloudSave.download = async () => { throw new Error('旧云存档已停用'); };
+      CloudSave.remove = async () => {};
+      CloudSave.touch = () => {};
+    }
+  } catch (e) { console.warn('disable old CloudSave', e); }
+
+  let syncing = false;
+  const OpusCloud = {
+    get auth() { return loadAuth(); },
+    isReady() { const a = loadAuth(); return !!(a && a.code && a.token); },
+    logout: clearAuth,
+    async check(code) { return await api('/api/check', { code }); },
+    async create(code, pw) {
+      const authKey = await authKeyFor(code, pw);
+      const j = await api('/api/create', { code, authKey });
+      saveAuth({ code, token: j.token, rev: j.rev || 0, at: Date.now() });
+      return j;
+    },
+    async login(code, pw) {
+      const authKey = await authKeyFor(code, pw);
+      const j = await api('/api/login', { code, authKey });
+      saveAuth({ code, token: j.token, rev: j.rev || 0, at: Date.now() });
+      return j;
+    },
+    async resolve() {
+      const a = loadAuth(); if (!a) { const e = new Error('NO_TOKEN'); e.code = 'NO_TOKEN'; throw e; }
+      return await api('/api/resolve', {}, a.token);
+    },
+    async downloadAndImport(game, world, url, onProgress) {
+      const res = await fetch(url);
+      if (!res.ok) { const e = new Error('DOWNLOAD_HTTP_' + res.status); throw e; }
+      const total = Number(res.headers.get('content-length') || 0);
+      let buf;
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        const chunks = []; let got = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value); got += value.length;
+          if (onProgress) onProgress(total ? Math.min(0.85, 0.85 * got / total) : 0.4, '正在下载云端存档…');
+        }
+        buf = new Uint8Array(got); let o = 0;
+        for (const c of chunks) { buf.set(c, o); o += c.length; }
+      } else {
+        buf = new Uint8Array(await res.arrayBuffer());
+      }
+      if (onProgress) onProgress(0.88, '正在校验存档…');
+      const sha = await sha256Hex(buf);
+      if (sha !== String(world.sha256 || '').toLowerCase()) {
+        const e = new Error('SIZE_MISMATCH'); e.code = 'SIZE_MISMATCH'; throw e;
+      }
+      const safeName = String(world.name || '世界').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 60) + '.zip';
+      const file = new File([buf], safeName, { type: 'application/zip' });
+      return await SaveExport.importAny(game, [file], (p, text) => { if (onProgress) onProgress(p, text || '正在导入存档…'); });
+    },
+    async sync(world, opts = {}) {
+      const a = loadAuth();
+      if (!a) return { skipped: true };
+      if (!world || !world.id) return { skipped: true };
+      if (syncing) return { busy: true };
+      syncing = true;
+      try {
+        const exp = await SaveExport.exportRaw(world, opts.progress);
+        const zipBytes = SaveExport.zip(exp.files);
+        const size = zipBytes.byteLength;
+        const maxBytes = (opts.maxMB || 50) * 1024 * 1024;
+        if (size > maxBytes) { const e = new Error('TOO_LARGE'); e.code = 'TOO_LARGE'; throw e; }
+        const sha256 = await sha256Hex(zipBytes);
+        const name = String(world.name || '世界').slice(0, 48) || '世界';
+        const at = Date.now();
+        const sign = await api('/api/sign-upload', { sha256, size, name, at }, a.token);
+        if (sign.unchanged) {
+          patchAuth({ rev: sign.rev || 0, lastSync: Date.now(), worldName: sign.world && sign.world.name || name });
+          return { ok: true, unchanged: true, rev: sign.rev || 0, size };
+        }
+        const blob = new Blob([zipBytes], { type: 'application/zip' });
+        let put = null, lastErr = null;
+        for (let i = 0; i < 3; i++) {
+          try {
+            put = await fetch(sign.upload.url, { method: 'PUT', headers: sign.upload.headers, body: blob });
+            if (put.ok) break;
+            const txt = await put.text().catch(() => '');
+            lastErr = new Error('上传失败 HTTP ' + put.status);
+            lastErr.code = 'UPLOAD_FAILED';
+            if (put.status < 500) throw lastErr;
+            await sleep(700 * (i + 1));
+          } catch (e) {
+            if (e && e.code === 'UPLOAD_FAILED') throw e;
+            lastErr = e;
+            await sleep(700 * (i + 1));
+          }
+        }
+        if (!put || !put.ok) throw lastErr || new Error('UPLOAD_FAILED');
+        let commit = null;
+        for (let i = 0; i < 3; i++) {
+          try {
+            commit = await api('/api/commit', { key: sign.upload.key, sha256, size, name, at, baseRev: sign.rev }, a.token);
+            break;
+          } catch (e) {
+            if (e && e.code === 'CONFLICT') throw e;
+            if (i === 2) throw e;
+            await sleep(600 * (i + 1));
+          }
+        }
+        patchAuth({ rev: commit.rev, lastSync: Date.now(), worldName: commit.world && commit.world.name || name });
+        return { ok: true, unchanged: false, rev: commit.rev, size };
+      } catch (e) {
+        if (e && (e.code === 'TOKEN_STALE' || e.code === 'TOKEN_EXPIRED' || e.code === 'BAD_TOKEN' || e.code === 'NO_TOKEN')) {
+          clearAuth();
+        }
+        throw e;
+      } finally {
+        syncing = false;
+      }
+    },
+    friendly
+  };
+  window.OpusCloud = OpusCloud;
+
+  // ------------------------------ 云存档向导 ------------------------------
+  class OpusCloudWizard extends FormScreen {
+    constructor(game, done) {
+      super(game, 'OpusMC 云存档');
+      this.doneCb = done || (() => {});
+      this.pauses = false;
+      this.titleY = 14;
+      this.step = 'code';
+      const a = loadAuth();
+      this.code = a && a.code ? a.code : '';
+      this.pw = ''; this.pw2 = '';
+      this.noteText = ''; this.noteBad = false;
+      this.busy = false; this.busyText = '';
+      this.worldInfo = null; this.downloadUrl = null;
+      this.finished = false;
+    }
+    setNote(text, bad) { this.noteText = String(text || ''); this.noteBad = !!bad; }
+    startBusy(text) {
+      this.busy = true; this.busyText = text || '请稍候…';
+      this.step = 'busy'; this.fields = {}; this.field = null; this.widgets = [];
+      try { this.game.ui.hideInput(); } catch (e) {}
+      this.layout();
+    }
+    goto(step) {
+      this.busy = false; this.step = step; this.fields = {}; this.field = null;
+      try { this.game.ui.hideInput(); } catch (e) {}
+      this.layout();
+    }
+    geom() {
+      const u = this.game.ui, cx = u.w / 2;
+      const fw = Math.min(260, Math.max(190, u.w - 60));
+      const fx = Math.round(cx - fw / 2);
+      const bw = Math.min(140, Math.floor((u.w - 36) / 2));
+      return {
+        u, cx, fw, fx, bw,
+        lx: Math.round(cx - bw - 6),
+        rx: Math.round(cx + 6),
+        top: Math.max(32, Math.floor(u.h / 2 - 112))
+      };
+    }
+    layout() {
+      const u = this.game.ui;
+      const { cx, fw, fx, bw, lx, rx, top } = this.geom();
+      this.fields = {}; this.field = null; this.widgets = [];
+      if (this.busy || this.step === 'busy') return;
+      if (this.step === 'code') {
+        const y = top + 68;
+        this.addField('code', fx, y, fw, '存档码（8–24 位字母/数字/-）', 24, v => v.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24));
+        this.widgets = [
+          { x: lx, y: y + 34, w: bw, h: 24, gold: true, label: '下一步', onClick: () => this.nextFromCode() },
+          { x: rx, y: y + 34, w: bw, h: 20, label: '跳过（仅本机）', onClick: () => this.skip() }
+        ];
+        this.focus('code');
+      } else if (this.step === 'login') {
+        const y = top + 68;
+        this.addField('pw', fx, y, fw, '密码', 64);
+        this.widgets = [
+          { x: lx, y: y + 34, w: bw, h: 24, gold: true, label: '登录并同步', onClick: () => this.doLogin() },
+          { x: rx, y: y + 34, w: bw, h: 20, label: '返回上一步', onClick: () => this.backToCode() }
+        ];
+        this.focus('pw');
+      } else if (this.step === 'create') {
+        this.addField('pw', fx, top + 72, fw, '设置密码（至少 6 位）', 64);
+        this.addField('pw2', fx, top + 100, fw, '确认密码', 64);
+        this.widgets = [
+          { x: lx, y: top + 130, w: bw, h: 24, gold: true, label: '创建并继续', onClick: () => this.doCreate() },
+          { x: rx, y: top + 130, w: bw, h: 20, label: '返回上一步', onClick: () => this.backToCode() }
+        ];
+        this.focus('pw');
+      } else if (this.step === 'cloudfound') {
+        this.widgets = [
+          { x: lx, y: top + 82, w: bw, h: 24, gold: true, label: '下载并导入', onClick: () => this.doDownload() },
+          { x: rx, y: top + 82, w: bw, h: 20, label: '直接继续', onClick: () => this.finish() },
+          { x: Math.round(cx - 64), y: top + 110, w: 128, h: 20, label: '换一个存档码', onClick: () => this.backToCode() }
+        ];
+      } else if (this.step === 'ready' || this.step === 'done') {
+        this.widgets = [
+          { x: Math.round(cx - 62), y: top + 116, w: 124, h: 24, gold: true, label: '进入游戏', onClick: () => this.finish() }
+        ];
+      }
+    }
+    focus(k) {
+      const u = this.game.ui, b = this.fields[k];
+      if (!b) return;
+      this.field = k;
+      try {
+        u.showInput(b.x + 4, b.y + 6, b.w - 8, 10, this[k], () => this.submit(), {
+          onInput: v => { this[k] = b.filter ? b.filter(v) : v; },
+          onEsc: () => this.onEsc(),
+          max: b.max
+        });
+      } catch (e) {}
+    }
+    backToCode() {
+      if (this.busy) return;
+      this.pw = ''; this.pw2 = ''; this.setNote('');
+      this.step = 'code'; this.layout();
+    }
+    onEsc() {
+      if (this.busy) return;
+      if (this.step === 'code') return this.skip();
+      if (this.step === 'login' || this.step === 'create') return this.backToCode();
+      if (this.step === 'cloudfound' || this.step === 'ready' || this.step === 'done') return this.finish();
+    }
+    submit() {
+      if (this.busy) return;
+      if (this.step === 'code') return this.nextFromCode();
+      if (this.step === 'login') return this.doLogin();
+      if (this.step === 'create') return this.doCreate();
+    }
+    skip() {
+      if (this.finished) return;
+      clearAuth();
+      this.finish();
+    }
+    finish() {
+      if (this.finished) return;
+      this.finished = true;
+      try { this.game.ui.hideInput(); } catch (e) {}
+      try { this.doneCb(); } catch (e) { console.warn('cloud wizard done', e); }
+    }
+    async nextFromCode() {
+      if (this.busy) return;
+      const code = normCode(this.code);
+      if (!CODE_RE.test(code)) { this.setNote('存档码格式不对：8–24 位字母/数字，可含 -', true); this.layout(); return; }
+      this.code = code;
+      this.setNote('');
+      this.startBusy('正在查询云端…');
+      try {
+        const j = await OpusCloud.check(code);
+        if (j.exists) { this.setNote(''); this.goto('login'); }
+        else { this.setNote(''); this.goto('create'); }
+      } catch (e) {
+        this.goto('code');
+        this.setNote(OpusCloud.friendly(e), true);
+      }
+    }
+    async doLogin() {
+      if (this.busy) return;
+      const pw = String(this.pw || '');
+      if (!pw) { this.setNote('请输入密码', true); this.focus('pw'); return; }
+      this.setNote('');
+      this.startBusy('正在登录…');
+      try {
+        await OpusCloud.login(this.code, pw);
+        this.pw = ''; this.pw2 = '';
+        await this.afterAuth();
+      } catch (e) {
+        if (e && e.code === 'BAD_PASSWORD') {
+          this.goto('login');
+          this.setNote('密码不对，请重新输入；不是你的码请返回换一个', true);
+        } else {
+          this.goto('login');
+          this.setNote(OpusCloud.friendly(e), true);
+        }
+      }
+    }
+    async doCreate() {
+      if (this.busy) return;
+      const pw = String(this.pw || ''), pw2 = String(this.pw2 || '');
+      if (pw.length < 6) { this.setNote('密码至少 6 位', true); this.focus('pw'); return; }
+      if (pw !== pw2) { this.setNote('两次输入的密码不一样', true); this.pw2 = ''; this.focus('pw2'); return; }
+      this.setNote('');
+      this.startBusy('正在创建云存档…');
+      try {
+        await OpusCloud.create(this.code, pw);
+        this.pw = ''; this.pw2 = '';
+        await this.afterAuth();
+      } catch (e) {
+        if (e && e.code === 'CODE_EXISTS') {
+          this.pw = ''; this.pw2 = '';
+          this.goto('login');
+          this.setNote('这个存档码刚被占用，如果是你的请输入密码，否则返回换一个', true);
+        } else {
+          this.goto('create');
+          this.setNote(OpusCloud.friendly(e), true);
+        }
+      }
+    }
+    async afterAuth() {
+      try {
+        const res = await OpusCloud.resolve();
+        if (res.world && res.download) {
+          this.worldInfo = res.world;
+          this.downloadUrl = res.download.url;
+          this.setNote('');
+          this.goto('cloudfound');
+        } else {
+          this.setNote('登录成功。这个存档码还没有云存档。\n进入世界后每 10 分钟及退出时会自动上传。', false);
+          this.goto('ready');
+        }
+      } catch (e) {
+        this.setNote('登录成功，但读取云端存档失败：' + OpusCloud.friendly(e) + '\n可先进入游戏，稍后自动同步会重试。', true);
+        this.goto('ready');
+      }
+    }
+    async doDownload() {
+      if (this.busy || !this.worldInfo || !this.downloadUrl) return;
+      this.startBusy('正在下载云端存档… 0%');
+      try {
+        const r = await OpusCloud.downloadAndImport(this.game, this.worldInfo, this.downloadUrl, (p, text) => {
+          const pct = Math.max(0, Math.min(100, Math.round((p || 0) * 100)));
+          this.busyText = (text || '正在下载云端存档…') + ' ' + pct + '%';
+        });
+        const nm = r && r.meta && r.meta.name || '世界（导入）';
+        this.setNote('已导入为世界「' + nm + '」。\n回标题后点「单人游戏」就能看到它。', false);
+        this.goto('done');
+      } catch (e) {
+        this.goto('cloudfound');
+        this.setNote('下载/导入失败：' + OpusCloud.friendly(e), true);
+      }
+    }
+    drawExtra(ui) {
+      const c = ui.ctx, cx = ui.w / 2, top = this.geom().top;
+      const L = (text, y, color) => Font.center(c, cut(text, ui.w - 14), cx, y, color || '#A0A0A0');
+      if (this.step === 'busy') {
+        const mid = Math.floor(ui.h / 2 - 10);
+        L('OpusMC 云存档', mid - 26, '#FFFFFF');
+        const lines = wrapLines(this.busyText || '请稍候…', ui.w - 30, 3);
+        lines.forEach((ln, i) => L(ln, mid + i * 13, '#E0E0E0'));
+        return;
+      }
+      if (this.step === 'code') {
+        L('输入存档码查询云端：已存在就输入密码登录；', top + 4, '#FFFFFF');
+        L('还没有就设置密码创建。下次换设备输入', top + 16, '#A0A0A0');
+        L('「存档码 + 密码」即可取回云存档。', top + 28, '#A0A0A0');
+        this.drawFlds(ui);
+      } else if (this.step === 'login') {
+        L('这个存档码已经被使用', top + 4, '#FFFFFF');
+        L('如果是你的存档，请输入密码继续同步；', top + 16, '#A0A0A0');
+        L('不是你的，请返回上一步换一个存档码。', top + 28, '#A0A0A0');
+        this.drawFlds(ui);
+      } else if (this.step === 'create') {
+        L('恭喜！这个存档码还没被使用', top + 2, '#55FF55');
+        L('请设置一个密码（至少 6 位）。', top + 14, '#FFFFFF');
+        L('以后在新设备输入「存档码 + 密码」取回存档。', top + 26, '#A0A0A0');
+        L('也可以返回上一步，换一个存档码。', top + 38, '#A0A0A0');
+        this.drawFlds(ui);
+      } else if (this.step === 'cloudfound') {
+        const w = this.worldInfo || {};
+        const mb = ((w.size || 0) / 1048576).toFixed(1);
+        const dt = w.at ? new Date(w.at) : null;
+        const ts = dt ? dt.toLocaleString() : '未知时间';
+        L('这个存档码已有云端存档', top + 4, '#FFFFFF');
+        L('世界：' + (w.name || '世界'), top + 20, '#E0E0E0');
+        L(ts + ' · ' + mb + ' MB', top + 34, '#A0A0A0');
+        L('要下载并导入到本机吗？', top + 54, '#FFFFFF');
+      } else if (this.step === 'ready') {
+        L('云存档已就绪', top + 44, '#55FF55');
+        L('进入世界后每 10 分钟 / 退出时自动上传。', top + 66, '#A0A0A0');
+        L('存档码：' + (loadAuth() && loadAuth().code || this.code), top + 82, '#E0E0E0');
+      } else if (this.step === 'done') {
+        L('云端存档已下载', top + 44, '#55FF55');
+        L('回标题后进入「单人游戏」选择导入的世界。', top + 66, '#A0A0A0');
+      }
+      if (this.noteText) {
+        const lines = wrapLines(this.noteText, ui.w - 18, 3);
+        const startY = ui.h - 16 - (lines.length - 1) * 10;
+        lines.forEach((ln, i) => Font.center(c, ln, cx, startY + i * 10, this.noteBad ? '#FF7777' : '#A0A0A0'));
+      }
+    }
+    drawFlds(ui) {
+      const c = ui.ctx;
+      for (const k in this.fields) {
+        const r = this.fields[k];
+        Font.draw(c, r.label, r.x, r.y - 11, '#A0A0A0');
+        ui.nine(this.field === k ? 'text_field_hl' : 'text_field', r.x, r.y, r.w, r.h, 1);
+        if (this.field !== k) {
+          const mask = k === 'pw' || k === 'pw2';
+          const val = mask ? '*'.repeat(String(this[k] || '').length) : cut(String(this[k] || ''), r.w - 8);
+          Font.draw(c, val, r.x + 4, r.y + 6, '#E0E0E0');
+        }
+      }
+    }
+  }
+  window.OpusCloudWizard = OpusCloudWizard;
+
+  // --------------------------- 自动同步钩子 ---------------------------
+  function report(g, res, silent) {
+    if (!res || res.skipped || res.busy || res.unchanged) return;
+    if (res.ok && g && g.ui && g.ui.message && !silent) g.ui.message('云存档已同步', '#AAAAAA');
+  }
+  function reportErr(g, e, silent) {
+    if (silent || !g || !g.ui || !g.ui.message) return;
+    g.ui.message('云存档：' + OpusCloud.friendly(e), '#FFAA00');
+  }
+  const _quit = Game.prototype.quitToTitle;
+  Game.prototype.quitToTitle = async function () {
+    const meta = !this.net && this.worldMeta ? this.worldMeta : null;
+    const r = await _quit.call(this);
+    if (meta && OpusCloud.isReady()) {
+      DB.getWorld(meta.id).catch(() => null).then(m => OpusCloud.sync(m || meta)).then(res => report(this, res, false), e => reportErr(this, e, false));
+    }
+    return r;
+  };
+  setInterval(() => {
+    const g = typeof game !== 'undefined' && game;
+    if (!g || g.state !== 'play' || g.net || !g.worldMeta || !OpusCloud.isReady()) return;
+    if (Date.now() - (g.__cloudAt || 0) < 600000) return;
+    g.__cloudAt = Date.now();
+    g.saveWorld(true).then(() => OpusCloud.sync(g.worldMeta)).then(res => report(g, res, false), e => {
+      g.__cloudAt = Date.now() - 540000;
+      reportErr(g, e, false);
+    });
+  }, 60000);
+  const closing = () => {
+    const g = typeof game !== 'undefined' && game;
+    if (!g || g.state !== 'play' || g.net || !g.worldMeta || !OpusCloud.isReady()) return;
+    g.saveWorld(true).then(() => OpusCloud.sync(g.worldMeta)).then(res => report(g, res, true), e => reportErr(g, e, true));
+  };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) closing(); });
+  window.addEventListener('pagehide', closing);
+})();
+
 </script>
 </body>
 </html>
