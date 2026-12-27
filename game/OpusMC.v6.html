@@ -1022970,6 +1022970,28 @@ Game.prototype.capturePanorama = function (size = 512) {
     return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   };
   const normCode = v => String(v || '').trim().toUpperCase().replace(/\s+/g, '');
+  const normWid = v => { const s = String(v == null ? '' : v).trim(); return /^[A-Za-z0-9_-]{4,64}$/.test(s) ? s : ''; };
+  async function bindWorldToCloud(world, wid, cloudName) {
+    const id = world && world.id;
+    const valid = normWid(wid);
+    if (!id || !valid) return;
+    try {
+      world.cloudWid = valid;
+      world.cloudName = cloudName || world.cloudName || world.name || '世界';
+      if (typeof DB !== 'undefined' && DB.getWorld && DB.putWorld) {
+        const m = await DB.getWorld(id).catch(() => null);
+        if (m) {
+          m.cloudWid = valid;
+          m.cloudName = cloudName || m.cloudName || m.name || '世界';
+          await DB.putWorld(m);
+        }
+      }
+      if (typeof game !== 'undefined' && game && game.worldMeta && game.worldMeta.id === id) {
+        game.worldMeta.cloudWid = valid;
+        game.worldMeta.cloudName = cloudName || game.worldMeta.cloudName || game.worldMeta.name || '世界';
+      }
+    } catch (e) { console.warn('bind cloud world', e); }
+  }
   const cut = (t, w) => {
     t = String(t == null ? '' : t);
     if (Font.width(t) <= w) return t;
@@ -1023162,6 +1023184,24 @@ Game.prototype.capturePanorama = function (size = 512) {
       const a = loadAuth(); if (!a) { const e = new Error('NO_TOKEN'); e.code = 'NO_TOKEN'; throw e; }
       return await api('/api/resolve', {}, a.token);
     },
+    async deleteWorld(wid) {
+      const a = loadAuth(); if (!a) { const e = new Error('NO_TOKEN'); e.code = 'NO_TOKEN'; throw e; }
+      const valid = normWid(wid);
+      if (!valid) { const e = new Error('INVALID_WID'); e.code = 'INVALID_WID'; throw e; }
+      try {
+        return await api('/api/delete-world', { wid: valid }, a.token);
+      } catch (e) {
+        // 第一次删除其实已成功但响应丢了，重试会得到 WORLD_NOT_FOUND；确认云端已没有它就算成功
+        if (e && e.code === 'WORLD_NOT_FOUND') {
+          try {
+            const r = await OpusCloud.resolve();
+            const ws = Array.isArray(r.worlds) ? r.worlds : [];
+            if (!ws.some(x => x && x.id === valid)) return Object.assign({ ok: true, already: true, wid: valid }, r);
+          } catch (e2) {}
+        }
+        throw e;
+      }
+    },
     async downloadAndImport(game, world, url, onProgress) {
       const res = await fetch(url);
       if (!res.ok) { const e = new Error('DOWNLOAD_HTTP_' + res.status); throw e; }
@@ -1023188,7 +1023228,9 @@ Game.prototype.capturePanorama = function (size = 512) {
       }
       const safeName = String(world.name || '世界').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 60) + '.zip';
       const file = new File([buf], safeName, { type: 'application/zip' });
-      return await SaveExport.importAny(game, [file], (p, text) => { if (onProgress) onProgress(p, text || '正在导入存档…'); });
+      const r = await SaveExport.importAny(game, [file], (p, text) => { if (onProgress) onProgress(p, text || '正在导入存档…'); });
+      if (r && r.meta && world && world.id) await bindWorldToCloud(r.meta, world.id, world.name);
+      return r;
     },
     async sync(world, opts = {}) {
       const a = loadAuth();
@@ -1023212,12 +1023254,37 @@ Game.prototype.capturePanorama = function (size = 512) {
         const sha256 = await sha256Hex(zipBytes);
         const name = String(world.name || '世界').slice(0, 48) || '世界';
         const at = Date.now();
-        const sign = await api('/api/sign-upload', { sha256, size, name, at }, a.token);
+        let wid = normWid(world.cloudWid);
+        let newWorld = false;
+        if (!wid) {
+          if (opts.newWorld === true) newWorld = true;
+          else {
+            try {
+              const rs = await api('/api/resolve', {}, a.token);
+              const matches = (rs.worlds || []).filter(x => x.name === name)
+                .sort((x, y) => ((y.updatedAt || y.at || 0) - (x.updatedAt || x.at || 0)));
+              if (matches.length) {
+                wid = normWid(matches[0].id);
+                if (wid) await bindWorldToCloud(world, wid, matches[0].name);
+              } else newWorld = true;
+            } catch (e) {
+              if (e && (e.code === 'TOKEN_STALE' || e.code === 'TOKEN_EXPIRED' || e.code === 'BAD_TOKEN' || e.code === 'NO_TOKEN')) throw e;
+              // 网络错误时不强行新建，交给服务端旧规则（唯一/最近世界）处理，成功后按返回 wid 绑定
+            }
+          }
+        }
+        const signBody = { sha256, size, name, at };
+        if (wid) signBody.wid = wid;
+        if (newWorld) signBody.newWorld = true;
+        const sign = await api('/api/sign-upload', signBody, a.token);
         if (sign.unchanged) {
+          const gotWid = sign.wid || wid || 'main';
+          await bindWorldToCloud(world, gotWid, sign.world && sign.world.name || name);
           patchAuth({ rev: sign.rev || 0, lastSync: Date.now(), worldName: sign.world && sign.world.name || name });
           clean();
-          return { ok: true, unchanged: true, rev: sign.rev || 0, size };
+          return { ok: true, unchanged: true, rev: sign.rev || 0, size, wid: gotWid };
         }
+        const targetWid = sign.wid || wid || '';
         const blob = new Blob([zipBytes], { type: 'application/zip' });
         let put = null, lastErr = null;
         for (let i = 0; i < 3; i++) {
@@ -1023239,17 +1023306,21 @@ Game.prototype.capturePanorama = function (size = 512) {
         let commit = null;
         for (let i = 0; i < 3; i++) {
           try {
-            commit = await api('/api/commit', { key: sign.upload.key, sha256, size, name, at, baseRev: sign.rev }, a.token);
+            const commitBody = { key: sign.upload.key, sha256, size, name, at, baseRev: sign.rev };
+            if (targetWid) commitBody.wid = targetWid;
+            commit = await api('/api/commit', commitBody, a.token);
             break;
           } catch (e) {
             if (e && e.code === 'CONFLICT') {
-              // 可能是上一次 commit 已成功但响应丢了：查云端最新是否就是这份
+              // 可能是上一次 commit 已成功但响应丢了：查目标世界最新是否就是这份
               try {
-                const cur = await api('/api/resolve', {}, a.token);
+                const cur = targetWid ? await api('/api/resolve', { wid: targetWid }, a.token) : await api('/api/resolve', {}, a.token);
                 if (cur.world && cur.world.sha256 === sha256 && cur.world.size === size) {
+                  const cw = cur.world.id || targetWid || 'main';
+                  await bindWorldToCloud(world, cw, cur.world.name || name);
                   patchAuth({ rev: cur.rev || 0, lastSync: Date.now(), worldName: cur.world.name || name });
                   clean();
-                  return { ok: true, unchanged: true, rev: cur.rev || 0, size };
+                  return { ok: true, unchanged: true, rev: cur.rev || 0, size, wid: cw };
                 }
               } catch (_) {}
               throw e;
@@ -1023258,9 +1023329,11 @@ Game.prototype.capturePanorama = function (size = 512) {
             await sleep(600 * (i + 1));
           }
         }
+        const finalWid = (commit && (commit.wid || commit.worldId)) || targetWid || 'main';
+        await bindWorldToCloud(world, finalWid, commit && commit.world && commit.world.name || name);
         patchAuth({ rev: commit.rev, lastSync: Date.now(), worldName: commit.world && commit.world.name || name });
         clean();
-        return { ok: true, unchanged: false, rev: commit.rev, size };
+        return { ok: true, unchanged: false, rev: commit.rev, size, wid: finalWid };
       } catch (e) {
         if (e && (e.code === 'TOKEN_STALE' || e.code === 'TOKEN_EXPIRED' || e.code === 'BAD_TOKEN' || e.code === 'NO_TOKEN')) {
           clearAuth();
@@ -1023288,6 +1023361,7 @@ Game.prototype.capturePanorama = function (size = 512) {
       this.noteText = ''; this.noteBad = false;
       this.busy = false; this.busyText = '';
       this.worldInfo = null; this.downloadUrl = null;
+      this.cloudWorlds = []; this.worldIndex = 0;
       this.finished = false;
     }
     setNote(text, bad) { this.noteText = String(text || ''); this.noteBad = !!bad; }
@@ -1023344,11 +1023418,34 @@ Game.prototype.capturePanorama = function (size = 512) {
         ];
         this.focus('pw');
       } else if (this.step === 'cloudfound') {
-        this.widgets = [
-          { x: lx, y: top + 82, w: bw, h: 24, gold: true, label: '下载并导入', onClick: () => this.doDownload() },
-          { x: rx, y: top + 82, w: bw, h: 20, label: '直接继续', onClick: () => this.finish() },
-          { x: Math.round(cx - 64), y: top + 110, w: 128, h: 20, label: '换一个存档码', onClick: () => this.backToCode() }
-        ];
+        const W = this.cloudWorlds || [];
+        const n = Math.min(W.length, 3);
+        const comp = u.h < 240;
+        const rw = Math.min(304, u.w - 16);
+        const rowTop = comp ? 38 : top + 34;
+        const step = comp ? 18 : 22;
+        const rh = comp ? 16 : 20;
+        for (let i = 0; i < n; i++) {
+          const w = W[i];
+          const mb = ((w.size || 0) / 1048576).toFixed(1);
+          this.widgets.push({
+            x: Math.round(cx - rw / 2), y: rowTop + i * step, w: rw, h: rh,
+            gold: this.worldIndex === i,
+            label: () => (this.worldIndex === i ? '▶ ' : '  ') + cut((w.name || '世界') + '  ·  ' + mb + ' MB', rw - 18),
+            onClick: () => {
+              this.worldIndex = i; this.worldInfo = w;
+              this.downloadUrl = w.download && w.download.url || '';
+              this.layout();
+            }
+          });
+        }
+        const actY = comp ? rowTop + n * step + 2 : rowTop + n * 22 + 8;
+        const bh1 = comp ? 22 : 24, bh2 = comp ? 22 : 20;
+        this.widgets.push(
+          { x: lx, y: actY, w: bw, h: bh1, gold: true, enabled: !!(this.worldInfo && this.downloadUrl), label: '下载并导入', onClick: () => this.doDownload() },
+          { x: rx, y: actY, w: bw, h: bh2, label: '直接继续', onClick: () => this.finish() },
+          { x: Math.round(cx - (comp ? 56 : 64)), y: actY + (comp ? 26 : 28), w: comp ? 112 : 128, h: comp ? 16 : 20, label: '换一个存档码', onClick: () => this.backToCode() }
+        );
       } else if (this.step === 'ready' || this.step === 'done') {
         this.widgets = [
           { x: Math.round(cx - 62), y: top + 116, w: 124, h: 24, gold: true, label: '进入游戏', onClick: () => this.finish() }
@@ -1023456,13 +1023553,20 @@ Game.prototype.capturePanorama = function (size = 512) {
     async afterAuth() {
       try {
         const res = await OpusCloud.resolve();
-        if (res.world && res.download) {
-          this.worldInfo = res.world;
-          this.downloadUrl = res.download.url;
+        let list = Array.isArray(res.worlds) ? res.worlds.slice() : [];
+        if (!list.length && res.world) {
+          list = [Object.assign({ id: 'main' }, res.world, { download: res.download || null })];
+        }
+        list = list.filter(w => w && w.download && w.download.url);
+        if (list.length) {
+          this.cloudWorlds = list;
+          this.worldIndex = 0;
+          this.worldInfo = list[0];
+          this.downloadUrl = list[0].download.url;
           this.setNote('');
           this.goto('cloudfound');
         } else {
-          this.setNote('登录成功。这个存档码还没有云存档。\n进入世界后每 10 分钟及退出时会自动上传。', false);
+          this.setNote('登录成功。这个存档码还没有云存档。\n进入世界后每 3 分钟或有改动退出时会自动上传。', false);
           this.goto('ready');
         }
       } catch (e) {
@@ -1023513,25 +1023617,36 @@ Game.prototype.capturePanorama = function (size = 512) {
         L('也可以返回上一步，换一个存档码。', top + 38, '#A0A0A0');
         this.drawFlds(ui);
       } else if (this.step === 'cloudfound') {
+        const W = this.cloudWorlds || [];
+        const comp = ui.h < 240;
         const w = this.worldInfo || {};
         const mb = ((w.size || 0) / 1048576).toFixed(1);
         const dt = w.at ? new Date(w.at) : null;
         const ts = dt ? dt.toLocaleString() : '未知时间';
-        L('这个存档码已有云端存档', top + 4, '#FFFFFF');
-        L('世界：' + (w.name || '世界'), top + 20, '#E0E0E0');
-        L(ts + ' · ' + mb + ' MB', top + 34, '#A0A0A0');
-        L('要下载并导入到本机吗？', top + 54, '#FFFFFF');
+        const n = Math.min(W.length, 3);
+        if (comp) {
+          L(W.length > 3 ? ('云端共 ' + W.length + ' 个，前 3 个可选：') : ('云端已有 ' + W.length + ' 个存档，选一个下载：'), 26, '#FFFFFF');
+          const actY = 38 + n * 18 + 2;
+          L((w.name || '未选择') + ' · ' + ts + ' · ' + mb + ' MB', actY + 46, '#A0A0A0');
+        } else {
+          L('云端已有 ' + W.length + ' 个存档，选择要下载的：', top + 4, '#FFFFFF');
+          if (W.length > 3) L('更多存档请进入游戏后在「云端…」面板里选', top + 16, '#808080');
+          L((w.name || '未选择') + ' · ' + ts + ' · ' + mb + ' MB', top + 162, '#A0A0A0');
+        }
       } else if (this.step === 'ready') {
         L('云存档已就绪', top + 44, '#55FF55');
-        L('进入世界后每 10 分钟 / 退出时自动上传。', top + 66, '#A0A0A0');
+        L('进入世界后每 3 分钟检查，有改动才自动上传。', top + 66, '#A0A0A0');
         L('存档码：' + (loadAuth() && loadAuth().code || this.code), top + 82, '#E0E0E0');
       } else if (this.step === 'done') {
         L('云端存档已下载', top + 44, '#55FF55');
         L('回标题后进入「单人游戏」选择导入的世界。', top + 66, '#A0A0A0');
       }
       if (this.noteText) {
-        const lines = wrapLines(this.noteText, ui.w - 18, 3);
-        const startY = ui.h - 16 - (lines.length - 1) * 10;
+        const compNote = ui.h < 240;
+        const maxN = compNote ? (ui.h < 180 ? 1 : 2) : 3;
+        const lines = wrapLines(this.noteText, ui.w - 18, maxN);
+        const bottomY = compNote ? ui.h - 10 : ui.h - 16;
+        const startY = bottomY - (lines.length - 1) * 10;
         lines.forEach((ln, i) => Font.center(c, ln, cx, startY + i * 10, this.noteBad ? '#FF7777' : '#A0A0A0'));
       }
     }
@@ -1023561,8 +1023676,12 @@ Game.prototype.capturePanorama = function (size = 512) {
       this.loading = true;
       this.busy = false;
       this.busyText = '';
-      this.world = null;
-      this.downloadUrl = null;
+      this.worlds = [];
+      this.cloudSel = 0;
+      this.page = 0;
+      this.confirmWid = '';
+      this.wantSelWid = '';
+      this.rowRects = [];
       this.note = '';
       this.noteBad = false;
       this.auth = loadAuth();
@@ -1023578,9 +1023697,26 @@ Game.prototype.capturePanorama = function (size = 512) {
       const bw = Math.min(140, Math.floor((u.w - 36) / 2));
       return { u, cx, bw, lx: Math.round(cx - bw - 6), rx: Math.round(cx + 6) };
     }
+    compact() { return this.game.ui.h < 236; }
+    baseY() { const u = this.game.ui; return this.compact() ? 17 : Math.max(34, Math.floor(u.h * 0.14)); }
+    rowTop() { return this.compact() ? 38 : this.baseY() + 40; }
+    rowStep() { return this.compact() ? 17 : 24; }
+    rowH() { return this.compact() ? 16 : 22; }
+    pageSize() {
+      const u = this.game.ui;
+      if (this.compact()) return Math.max(2, Math.min(4, Math.floor((u.h - 78 - this.rowTop()) / this.rowStep())));
+      return Math.max(2, Math.min(4, Math.floor((u.h - 104 - 24 - this.rowTop()) / this.rowStep())));
+    }
+    selectedWorld() {
+      if (!this.worlds.length) return null;
+      const i = Math.max(0, Math.min(this.worlds.length - 1, this.cloudSel));
+      return this.worlds[i] || null;
+    }
+    rowWidth() { const u = this.game.ui; return Math.min(304, Math.max(180, u.w - 16)); }
     layout() {
       const { u, cx, bw, lx, rx } = this.geo();
       this.widgets = [];
+      this.rowRects = [];
       if (this.busy) return;
       if (!this.auth) {
         this.widgets = [
@@ -1023600,22 +1023736,63 @@ Game.prototype.capturePanorama = function (size = 512) {
         ];
         return;
       }
-      const y1 = u.h - 86, y2 = u.h - 56;
-      if (this.world) {
-        this.widgets.push({ x: lx, y: y1, w: bw, h: 24, gold: true, label: '下载并导入', onClick: () => this.doDownload() });
-      } else {
-        this.widgets.push({ x: lx, y: y1, w: bw, h: 24, label: '刷新云端', onClick: () => this.load() });
+      const n = this.worlds.length;
+      const ps = this.pageSize();
+      const pages = Math.max(1, Math.ceil(n / ps));
+      if (this.page >= pages) this.page = pages - 1;
+      if (this.page < 0) this.page = 0;
+      if (n) {
+        const lo = this.page * ps, hi = Math.min(n, lo + ps) - 1;
+        if (this.cloudSel < lo || this.cloudSel > hi) this.cloudSel = Math.max(lo, Math.min(hi, this.cloudSel));
+        if (this.cloudSel >= n) this.cloudSel = n - 1;
+      } else this.cloudSel = 0;
+      const rt = this.rowTop(), rw = this.rowWidth(), rx0 = Math.round(cx - rw / 2);
+      const lo = this.page * ps, hi = Math.min(n, lo + ps);
+      const comp = this.compact();
+      const step = this.rowStep(), rh = this.rowH();
+      for (let i = lo; i < hi; i++) {
+        this.rowRects.push({ x: rx0, y: rt + (i - lo) * step, w: rw, h: rh, index: i });
       }
-      this.widgets.push({
-        x: rx, y: y1, w: bw, h: 24, gold: !this.world,
-        enabled: !!this.localSel,
-        label: this.localSel ? '上传选中的世界' : '先选中一个世界',
-        onClick: () => this.doUpload()
-      });
+      if (pages > 1) {
+        const ay = comp ? 17 : this.baseY() + 10, ah = comp ? 14 : 16;
+        this.widgets.push(
+          { x: rx0, y: ay, w: 26, h: ah, enabled: this.page > 0,
+            label: '◀', onClick: () => { this.page--; this.cloudSel = this.page * ps; this.confirmWid = ''; this.layout(); } },
+          { x: rx0 + rw - 26, y: ay, w: 26, h: ah, enabled: this.page < pages - 1,
+            label: '▶', onClick: () => { this.page++; this.cloudSel = this.page * ps; this.confirmWid = ''; this.layout(); } }
+        );
+      }
+      const cur = this.selectedWorld();
+      const canDownload = !!(cur && cur.download && cur.download.url);
+      const y1 = comp ? u.h - 54 : u.h - 92, y2 = comp ? u.h - 26 : u.h - 60;
+      const h1 = comp ? 22 : 24, h2 = comp ? 18 : 20;
       this.widgets.push(
-        { x: lx, y: y2, w: bw, h: 20, label: '换存档码 / 退出', onClick: () => this.openWizard() },
-        { x: rx, y: y2, w: bw, h: 20, label: '返回', onClick: () => this.back() }
+        { x: lx, y: y1, w: bw, h: h1, gold: canDownload, enabled: canDownload,
+          label: cur ? '下载选中' : '刷新云端',
+          onClick: () => { if (cur) this.doDownload(); else this.load(); } },
+        { x: rx, y: y1, w: bw, h: h1, gold: !cur && !!this.localSel, enabled: !!this.localSel,
+          label: this.localSel ? '上传选中的世界' : '先选中一个世界', onClick: () => this.doUpload() }
       );
+      const bw3 = Math.min(94, Math.floor((u.w - (comp ? 18 : 24)) / 3));
+      const gap = comp ? 4 : 6, total3 = bw3 * 3 + gap * 2, x3 = Math.round(cx - total3 / 2);
+      this.widgets.push(
+        { x: x3, y: y2, w: bw3, h: h2, enabled: !!cur,
+          label: cur && this.confirmWid === cur.id ? '再点确认' : '删除云端', onClick: () => this.doDelete() },
+        { x: x3 + bw3 + gap, y: y2, w: bw3, h: h2, label: '换存档码', onClick: () => this.openWizard() },
+        { x: x3 + (bw3 + gap) * 2, y: y2, w: bw3, h: h2, label: '返回', onClick: () => this.back() }
+      );
+    }
+    mouseDown(ui, mx, my, button) {
+      if (button === 0 && !this.busy && this.auth && !this.loading && !this.needLogin) {
+        for (const r of this.rowRects || []) {
+          if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+            this.cloudSel = r.index; this.confirmWid = '';
+            this.layout();
+            return;
+          }
+        }
+      }
+      super.mouseDown(ui, mx, my, button);
     }
     openWizard() {
       const g = this.game;
@@ -1023626,14 +1023803,24 @@ Game.prototype.capturePanorama = function (size = 512) {
       const a = loadAuth();
       this.auth = a;
       this.needLogin = false;
-      if (!a) { this.loading = false; this.world = null; this.layout(); return; }
+      if (!a) { this.loading = false; this.worlds = []; this.layout(); return; }
+      const prev = this.selectedWorld();
+      const preferWid = this.wantSelWid || (prev && prev.id) || '';
+      this.wantSelWid = '';
       this.loading = true;
       if (!keepNote) this.say('');
       if (this.game.ui.screen === this) this.layout();
       try {
         const res = await OpusCloud.resolve();
-        this.world = res.world || null;
-        this.downloadUrl = res.download ? res.download.url : null;
+        let ws = Array.isArray(res.worlds) ? res.worlds.slice() : [];
+        if (!ws.length && res.world) ws = [Object.assign({}, res.world, { download: res.download || res.world.download })];
+        ws.sort((x, y) => ((y.at || y.updatedAt || 0) - (x.at || x.updatedAt || 0)));
+        this.worlds = ws;
+        const idx = preferWid ? ws.findIndex(w => w.id === preferWid) : -1;
+        this.cloudSel = idx >= 0 ? idx : 0;
+        const ps = this.pageSize();
+        this.page = Math.floor(this.cloudSel / ps);
+        this.confirmWid = '';
       } catch (e) {
         const c = e && e.code;
         if (c === 'NO_TOKEN' || c === 'BAD_TOKEN' || c === 'TOKEN_EXPIRED' || c === 'TOKEN_STALE') {
@@ -1023642,7 +1023829,8 @@ Game.prototype.capturePanorama = function (size = 512) {
         } else {
           this.say('读取云端失败：' + OpusCloud.friendly(e), true);
         }
-        this.world = null;
+        this.worlds = [];
+        this.cloudSel = 0; this.page = 0;
       }
       this.loading = false;
       if (this.game.ui.screen === this) this.layout();
@@ -1023661,15 +1023849,20 @@ Game.prototype.capturePanorama = function (size = 512) {
       }
     }
     async doDownload() {
-      if (this.busy || !this.world || !this.downloadUrl) return;
+      const w = this.selectedWorld();
+      const url = w && w.download && w.download.url;
+      if (this.busy || !w || !url) {
+        if (!url && !this.busy) { this.say('这个云端世界暂时拿不到下载地址，请刷新后再试。', true); this.layout(); }
+        return;
+      }
       this.busy = true; this.busyText = '正在下载云端存档… 0%'; this.layout();
       try {
-        const r = await OpusCloud.downloadAndImport(this.game, this.world, this.downloadUrl, (p, text) => {
+        const r = await OpusCloud.downloadAndImport(this.game, w, url, (p, text) => {
           const pct = Math.max(0, Math.min(100, Math.round((p || 0) * 100)));
           this.busyText = (text || '正在下载云端存档…') + ' ' + pct + '%';
         });
         this.busy = false;
-        const nm = r && r.meta && r.meta.name || '世界（导入）';
+        const nm = r && r.meta && r.meta.name || w.name || '世界（导入）';
         this.say('已导入为世界「' + nm + '」。回世界列表就能看到。', false);
         this.layout();
       } catch (e) {
@@ -1023683,12 +1023876,38 @@ Game.prototype.capturePanorama = function (size = 512) {
       try {
         const meta = await DB.getWorld(this.localSel.id) || this.localSel;
         const r = await OpusCloud.sync(meta, { force: true, progress: (f, t) => { this.busyText = (t || '正在打包上传…') + ' ' + Math.round((f || 0) * 100) + '%'; } });
+        if (r && r.wid) {
+          try { this.localSel.cloudWid = r.wid; } catch (e) {}
+          this.wantSelWid = r.wid;
+        }
         this.busy = false;
         await this.load(true);
-        this.say('已上传：' + (this.localSel.name || '世界') + (r && r.unchanged ? '（云端已是最新）' : ''), false);
+        this.say('已上传：' + (meta.name || this.localSel.name || '世界') + (r && r.unchanged ? '（云端已是最新）' : ''), false);
         this.layout();
       } catch (e) {
         this.busy = false; this.say('上传失败：' + OpusCloud.friendly(e), true); this.layout();
+      }
+    }
+    async doDelete() {
+      if (this.busy) return;
+      const w = this.selectedWorld();
+      if (!w) return;
+      if (this.confirmWid !== w.id) {
+        this.confirmWid = w.id;
+        this.say('再点一次「删除云端」确认删除：' + (w.name || w.id), true);
+        this.layout();
+        return;
+      }
+      this.busy = true; this.busyText = '正在删除云端世界…'; this.layout();
+      try {
+        await OpusCloud.deleteWorld(w.id);
+        this.busy = false; this.confirmWid = '';
+        await this.load(true);
+        this.say('已删除云端世界：' + (w.name || w.id), false);
+        this.layout();
+      } catch (e) {
+        this.busy = false; this.confirmWid = '';
+        this.say('删除失败：' + OpusCloud.friendly(e), true); this.layout();
       }
     }
     drawExtra(ui) {
@@ -1023700,7 +1023919,8 @@ Game.prototype.capturePanorama = function (size = 512) {
         wrapLines(this.busyText || '请稍候…', ui.w - 30, 3).forEach((ln, i) => L(ln, mid - 8 + i * 13, '#E0E0E0'));
         return;
       }
-      const base = Math.max(42, Math.floor(ui.h * 0.24));
+      const comp = this.compact();
+      const base = this.baseY();
       if (!this.auth) {
         L('还没有登录云存档', base, '#FFFFFF');
         L('登录后可以把选中的本机世界传到云端，', base + 18, '#A0A0A0');
@@ -1023712,22 +1023932,56 @@ Game.prototype.capturePanorama = function (size = 512) {
         L('点下面按钮重新输入密码；', base + 18, '#A0A0A0');
         L('也可以换一个存档码。', base + 32, '#A0A0A0');
       } else {
-        const w = this.world;
-        L('当前存档码：' + (this.auth && this.auth.code || ''), base, '#FFFFFF');
-        if (w) {
-          const mb = ((w.size || 0) / 1048576).toFixed(1);
-          const ts = w.at ? new Date(w.at).toLocaleString() : '未知时间';
-          L('云端世界：' + (w.name || '世界'), base + 18, '#E0E0E0');
-          L(ts + ' · ' + mb + ' MB', base + 32, '#A0A0A0');
+        const n = this.worlds.length;
+        const ps = this.pageSize();
+        const pages = Math.max(1, Math.ceil(n / ps));
+        if (comp) {
+          L('存档码：' + (this.auth && this.auth.code || ''), 17, '#FFFFFF');
+          L('本机：' + (this.localSel ? this.localSel.name : '未选中') + '  ·  云端：' + n + (pages > 1 ? '（' + (this.page + 1) + '/' + pages + '）' : ''), 28, this.localSel ? '#80C8FF' : '#808080');
         } else {
-          L('云端还没有存档', base + 18, '#808080');
-          L('选中本机世界点上传，或在游戏里自动同步。', base + 32, '#808080');
+          L('当前存档码：' + (this.auth && this.auth.code || ''), base, '#FFFFFF');
+          if (n) {
+            L('云端世界：' + n + ' 个' + (pages > 1 ? '（第 ' + (this.page + 1) + '/' + pages + ' 页）' : ''), base + 13, '#A0A0A0');
+          } else {
+            L('云端还没有存档', base + 13, '#808080');
+          }
+          L(this.localSel ? ('本机选中：' + this.localSel.name) : '本机未选中任何世界', base + 26, this.localSel ? '#80C8FF' : '#808080');
         }
-        L(this.localSel ? ('选中的本机世界：' + this.localSel.name) : '还没有选中任何本机世界', base + 58, this.localSel ? '#80C8FF' : '#808080');
+        if (!n) {
+          const rt = this.rowTop();
+          L('选中本机世界后点「上传选中的世界」', rt + (comp ? 2 : 6), '#A0A0A0');
+          L('上传成功后这里会列出云端世界。', rt + (comp ? 18 : 22), '#808080');
+        } else {
+          for (const r of this.rowRects || []) {
+            const i = r.index;
+            if (i < 0 || i >= n) continue;
+            const w = this.worlds[i] || {};
+            const sel = i === this.cloudSel;
+            c.fillStyle = sel ? 'rgba(52,98,150,0.88)' : 'rgba(0,0,0,0.42)';
+            c.fillRect(r.x, r.y, r.w, r.h);
+            c.strokeStyle = sel ? '#FFFFFF' : 'rgba(180,180,180,0.35)';
+            c.lineWidth = 1;
+            c.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+            const mb = ((w.size || 0) / 1048576).toFixed(1) + ' MB';
+            const t = w.at || w.updatedAt || 0;
+            let ts = '';
+            if (t) { try { ts = new Date(t).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); } catch (e) {} }
+            const meta = mb + (ts ? ' · ' + ts : '');
+            const metaW = Font.width(meta);
+            const nameW = Math.max(40, r.w - 16 - metaW);
+            if (comp) {
+              Font.draw(c, cut(w.name || '世界', nameW), r.x + 5, r.y + 4, '#FFFFFF');
+              Font.draw(c, meta, r.x + r.w - 5 - metaW, r.y + 4, sel ? '#D8ECFF' : '#A0A0A0');
+            } else {
+              Font.draw(c, cut(w.name || '世界', nameW), r.x + 5, r.y + 2, '#FFFFFF');
+              Font.draw(c, meta, r.x + r.w - 5 - metaW, r.y + 11, sel ? '#D8ECFF' : '#A0A0A0');
+            }
+          }
+        }
       }
       if (this.note) {
-        const lines = wrapLines(this.note, ui.w - 18, 2);
-        const startY = ui.h - 118 - (lines.length - 1) * 10;
+        const lines = wrapLines(this.note, ui.w - 18, comp && ui.h < 180 ? 1 : 2);
+        const startY = comp ? (ui.h - 66 - (lines.length - 1) * 10) : (ui.h - 104 - (lines.length - 1) * 10);
         lines.forEach((ln, i) => Font.center(c, ln, cx, startY + i * 10, this.noteBad ? '#FF7777' : '#A0A0A0'));
       }
     }
