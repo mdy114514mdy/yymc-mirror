@@ -1023087,8 +1023087,47 @@ Game.prototype.capturePanorama = function (size = 512) {
   } catch (e) { console.warn('disable old CloudSave', e); }
 
   let syncing = false;
+  const cloudDirty = new Set();
+  const cloudDirtyAt = new Map();
+  const cloudBaseSig = new Map();
+  function metaSignature(m) {
+    try {
+      return JSON.stringify({
+        p: m.player || null,
+        g: m.guests || null,
+        s: m.stats || null,
+        a: m.adv || null,
+        sp: m.spawn || null,
+        mode: m.mode || null,
+        diff: m.difficulty == null ? null : m.difficulty
+      });
+    } catch (e) { return ''; }
+  }
+  // 只有写入区块（或世界 meta 的玩家/访客状态变化）才算有改动；纯挂机不触发打包。
+  try {
+    if (typeof DB !== 'undefined' && DB.putChunks) {
+      const _putChunks = DB.putChunks;
+      DB.putChunks = async function (id, list) {
+        const r = await _putChunks.call(this, id, list);
+        if (list && list.length) {
+          const wid = String(id).split('~')[0];
+          cloudDirty.add(wid);
+          cloudDirtyAt.set(wid, Date.now());
+        }
+        return r;
+      };
+    }
+  } catch (e) { console.warn('cloud dirty hook', e); }
+  function cloudNeedsUpload(world) {
+    if (!world || !world.id) return false;
+    if (cloudDirty.has(world.id)) return true;
+    const sig = metaSignature(world);
+    if (cloudBaseSig.has(world.id)) return sig !== cloudBaseSig.get(world.id);
+    return true;
+  }
   const OpusCloud = {
     get auth() { return loadAuth(); },
+    get busy() { return syncing; },
     isReady() { const a = loadAuth(); return !!(a && a.code && a.token); },
     logout: clearAuth,
     async check(code) { return await api('/api/check', { code }); },
@@ -1023156,6 +1023195,13 @@ Game.prototype.capturePanorama = function (size = 512) {
       if (!a) return { skipped: true };
       if (!world || !world.id) return { skipped: true };
       if (syncing) return { busy: true };
+      if (!opts.force && !cloudNeedsUpload(world)) return { skipped: true, clean: true };
+      const startedAt = Date.now();
+      const sigAtStart = metaSignature(world);
+      const clean = () => {
+        cloudBaseSig.set(world.id, sigAtStart);
+        if ((cloudDirtyAt.get(world.id) || 0) <= startedAt) cloudDirty.delete(world.id);
+      };
       syncing = true;
       try {
         const exp = await SaveExport.exportRaw(world, opts.progress);
@@ -1023169,6 +1023215,7 @@ Game.prototype.capturePanorama = function (size = 512) {
         const sign = await api('/api/sign-upload', { sha256, size, name, at }, a.token);
         if (sign.unchanged) {
           patchAuth({ rev: sign.rev || 0, lastSync: Date.now(), worldName: sign.world && sign.world.name || name });
+          clean();
           return { ok: true, unchanged: true, rev: sign.rev || 0, size };
         }
         const blob = new Blob([zipBytes], { type: 'application/zip' });
@@ -1023201,6 +1023248,7 @@ Game.prototype.capturePanorama = function (size = 512) {
                 const cur = await api('/api/resolve', {}, a.token);
                 if (cur.world && cur.world.sha256 === sha256 && cur.world.size === size) {
                   patchAuth({ rev: cur.rev || 0, lastSync: Date.now(), worldName: cur.world.name || name });
+                  clean();
                   return { ok: true, unchanged: true, rev: cur.rev || 0, size };
                 }
               } catch (_) {}
@@ -1023211,6 +1023259,7 @@ Game.prototype.capturePanorama = function (size = 512) {
           }
         }
         patchAuth({ rev: commit.rev, lastSync: Date.now(), worldName: commit.world && commit.world.name || name });
+        clean();
         return { ok: true, unchanged: false, rev: commit.rev, size };
       } catch (e) {
         if (e && (e.code === 'TOKEN_STALE' || e.code === 'TOKEN_EXPIRED' || e.code === 'BAD_TOKEN' || e.code === 'NO_TOKEN')) {
@@ -1023633,10 +1023682,10 @@ Game.prototype.capturePanorama = function (size = 512) {
       this.busy = true; this.busyText = '正在打包上传：' + this.localSel.name + '…'; this.layout();
       try {
         const meta = await DB.getWorld(this.localSel.id) || this.localSel;
-        await OpusCloud.sync(meta, { progress: (f, t) => { this.busyText = (t || '正在打包上传…') + ' ' + Math.round((f || 0) * 100) + '%'; } });
+        const r = await OpusCloud.sync(meta, { force: true, progress: (f, t) => { this.busyText = (t || '正在打包上传…') + ' ' + Math.round((f || 0) * 100) + '%'; } });
         this.busy = false;
         await this.load(true);
-        this.say('已上传：' + (this.localSel.name || '世界'), false);
+        this.say('已上传：' + (this.localSel.name || '世界') + (r && r.unchanged ? '（云端已是最新）' : ''), false);
         this.layout();
       } catch (e) {
         this.busy = false; this.say('上传失败：' + OpusCloud.friendly(e), true); this.layout();
@@ -1023687,6 +1023736,7 @@ Game.prototype.capturePanorama = function (size = 512) {
   window.OpusCloudPanel = OpusCloudPanel;
 
   // --------------------------- 自动同步钩子 ---------------------------
+  // 每 3 分钟一次；只在单机或 P2P 房主下生效，P2P 访客不同步。
   function report(g, res, silent) {
     if (!res || res.skipped || res.busy || res.unchanged) return;
     if (res.ok && g && g.ui && g.ui.message && !silent) g.ui.message('云存档已同步', '#AAAAAA');
@@ -1023695,9 +1023745,28 @@ Game.prototype.capturePanorama = function (size = 512) {
     if (silent || !g || !g.ui || !g.ui.message) return;
     g.ui.message('云存档：' + OpusCloud.friendly(e), '#FFAA00');
   }
+  // 进入世界时记录一份基线（刚加载的存档世界视为无改动），避免一进世界或挂机就反复打包
+  try {
+    const _loadWorld = Game.prototype.loadWorld;
+    Game.prototype.loadWorld = async function (...a) {
+      const r = await _loadWorld.apply(this, a);
+      try {
+        if (this.worldMeta && !this.p2pGuest && !this.net) {
+          const id = this.worldMeta.id;
+          const m = await DB.getWorld(id).catch(() => null) || this.worldMeta;
+          cloudBaseSig.set(id, metaSignature(m));
+          cloudDirty.delete(id);
+          cloudDirtyAt.delete(id);
+        }
+      } catch (e) {}
+      this.__cloudAt = Date.now();
+      return r;
+    };
+  } catch (e) { console.warn('cloud load hook', e); }
+
   const _quit = Game.prototype.quitToTitle;
   Game.prototype.quitToTitle = async function () {
-    const meta = !this.net && this.worldMeta ? this.worldMeta : null;
+    const meta = !this.net && !this.p2pGuest && this.worldMeta ? this.worldMeta : null;
     const r = await _quit.call(this);
     if (meta && OpusCloud.isReady()) {
       DB.getWorld(meta.id).catch(() => null).then(m => OpusCloud.sync(m || meta)).then(res => report(this, res, false), e => reportErr(this, e, false));
@@ -1023706,18 +1023775,26 @@ Game.prototype.capturePanorama = function (size = 512) {
   };
   setInterval(() => {
     const g = typeof game !== 'undefined' && game;
-    if (!g || g.state !== 'play' || g.net || !g.worldMeta || !OpusCloud.isReady()) return;
-    if (Date.now() - (g.__cloudAt || 0) < 600000) return;
+    if (!g || g.state !== 'play' || g.net || g.p2pGuest || !g.worldMeta || !OpusCloud.isReady()) return;
+    if (OpusCloud.busy) return; // 上一次上传还没结束，直接跳过本轮
+    if (g.__cloudAt == null) { g.__cloudAt = Date.now(); return; }
+    if (Date.now() - (g.__cloudAt || 0) < 180000) return;
     g.__cloudAt = Date.now();
-    g.saveWorld(true).then(() => OpusCloud.sync(g.worldMeta)).then(res => report(g, res, false), e => {
-      g.__cloudAt = Date.now() - 540000;
-      reportErr(g, e, false);
-    });
-  }, 60000);
+    g.saveWorld(true).then(() => {
+      if (g.p2pGuest || g.net || !g.worldMeta || !OpusCloud.isReady() || OpusCloud.busy) return;
+      return OpusCloud.sync(g.worldMeta).then(res => report(g, res, false), e => {
+        g.__cloudAt = Date.now() - 165000;
+        reportErr(g, e, false);
+      });
+    }).catch(() => { g.__cloudAt = Date.now() - 165000; });
+  }, 15000);
+  let closingBusy = false;
   const closing = () => {
     const g = typeof game !== 'undefined' && game;
-    if (!g || g.state !== 'play' || g.net || !g.worldMeta || !OpusCloud.isReady()) return;
-    g.saveWorld(true).then(() => OpusCloud.sync(g.worldMeta)).then(res => report(g, res, true), e => reportErr(g, e, true));
+    if (!g || g.state !== 'play' || g.net || g.p2pGuest || !g.worldMeta || !OpusCloud.isReady()) return;
+    if (closingBusy || OpusCloud.busy) return;
+    closingBusy = true;
+    g.saveWorld(true).then(() => OpusCloud.sync(g.worldMeta)).then(res => report(g, res, true), e => reportErr(g, e, true)).finally(() => { closingBusy = false; });
   };
   document.addEventListener('visibilitychange', () => { if (document.hidden) closing(); });
   window.addEventListener('pagehide', closing);
