@@ -1006440,10 +1006440,9 @@ class AccountScreen extends FormScreen {
       y: 136,
       w: 148,
       h: 20,
-      label: confirmDel ? '再点一次：永久删除' : '删除账号',
-      color: confirmDel ? '#FF6060' : undefined,
-      tip: ['删除账号、云存档、解锁记录，不能恢复', '这台设备上的存档不受影响'],
-      onClick: () => this.del()
+      label: '删除存档码',
+      tip: ['删除云存档码和云端全部世界，不能恢复', '这台设备上的本机世界不受影响'],
+      onClick: () => { if (window.OpusCloudDeleteScreen) g.ui.open(new window.OpusCloudDeleteScreen(g, this)); }
     }, ...(!Companion.shown ? [] : [{
       x: cx - 150,
       y: 184,
@@ -1023202,6 +1023201,26 @@ Game.prototype.capturePanorama = function (size = 512) {
         throw e;
       }
     },
+    async deleteCode() {
+      const a = loadAuth(); if (!a) { const e = new Error('NO_TOKEN'); e.code = 'NO_TOKEN'; throw e; }
+      try {
+        const r = await api('/api/delete-code', { confirm: true }, a.token);
+        clearAuth();
+        return r;
+      } catch (e) {
+        // 第一次已删成功但响应丢了：重试会因 meta 消失得到 TOKEN_STALE；用 /api/check 确认码已不存在即算成功
+        if (e && (e.code === 'TOKEN_STALE' || e.code === 'TOKEN_EXPIRED' || e.code === 'BAD_TOKEN')) {
+          try {
+            const chk = await api('/api/check', { code: a.code });
+            if (chk && chk.ok !== false && chk.exists === false) {
+              clearAuth();
+              return { ok: true, already: true };
+            }
+          } catch (e2) {}
+        }
+        throw e;
+      }
+    },
     async downloadAndImport(game, world, url, onProgress) {
       const res = await fetch(url);
       if (!res.ok) { const e = new Error('DOWNLOAD_HTTP_' + res.status); throw e; }
@@ -1023988,6 +1024007,181 @@ Game.prototype.capturePanorama = function (size = 512) {
     onEsc() { this.back(); }
   }
   window.OpusCloudPanel = OpusCloudPanel;
+
+  // -------------------- 删除整个云存档码（替代账号页原「删除账号」按钮） --------------------
+  class OpusCloudDeleteScreen extends MenuScreen {
+    constructor(game, parent) {
+      super(game, '删除存档码');
+      this.parent = parent || null;
+      this.pauses = false;
+      this.titleY = 8;
+      this.auth = loadAuth();
+      this.needLogin = false;
+      this.loading = !!this.auth;
+      this.busy = false;
+      this.busyText = '';
+      this.worlds = [];
+      this.confirm = false;
+      this.doneCode = '';
+      this.note = '';
+      this.noteBad = false;
+      this.load();
+    }
+    say(text, bad) { this.note = String(text || ''); this.noteBad = !!bad; }
+    compact() { return this.game.ui.h < 236; }
+    baseY() { return this.compact() ? 17 : Math.max(34, Math.floor(this.game.ui.h * 0.14)); }
+    layout() {
+      const u = this.game.ui, cx = u.w / 2;
+      this.widgets = [];
+      if (this.busy) return;
+      if (this.doneCode) {
+        this.widgets = [{ x: cx - 70, y: u.h - (this.compact() ? 40 : 50), w: 140, h: 22, gold: true, label: '返回账号', onClick: () => this.back() }];
+        return;
+      }
+      if (!this.auth) {
+        this.widgets = [
+          { x: cx - 110, y: u.h - 86, w: 220, h: 24, gold: true, label: '登录云存档', onClick: () => this.openWizard() },
+          { x: cx - 70, y: u.h - 54, w: 140, h: 20, label: '返回', onClick: () => this.back() }
+        ];
+        return;
+      }
+      if (this.loading) {
+        this.widgets = [{ x: cx - 60, y: u.h - 40, w: 120, h: 20, label: '返回', onClick: () => this.back() }];
+        return;
+      }
+      if (this.needLogin) {
+        this.widgets = [
+          { x: cx - 100, y: u.h - 86, w: 200, h: 24, gold: true, label: '重新输入密码', onClick: () => this.openWizard() },
+          { x: cx - 70, y: u.h - 54, w: 140, h: 20, label: '返回', onClick: () => this.back() }
+        ];
+        return;
+      }
+      const comp = this.compact();
+      const dy = comp ? u.h - 56 : u.h - 90;
+      this.widgets.push({
+        x: cx - 110, y: dy, w: 220, h: comp ? 22 : 26,
+        color: this.confirm ? '#FF6060' : undefined,
+        label: this.confirm ? '再点一次：永久删除' : '删除存档码',
+        onClick: () => this.doDelete()
+      }, {
+        x: cx - 70, y: dy + (comp ? 28 : 34), w: 140, h: comp ? 18 : 20,
+        label: '返回', onClick: () => this.back()
+      });
+    }
+    openWizard() {
+      const g = this.game;
+      if (this.auth) OpusCloud.logout();
+      g.ui.open(new OpusCloudWizard(g, () => g.ui.open(new OpusCloudDeleteScreen(g, this.parent))));
+    }
+    async load() {
+      const a = loadAuth();
+      this.auth = a;
+      this.needLogin = false;
+      if (!a) {
+        this.loading = false; this.worlds = [];
+        if (this.game.ui.screen === this) this.layout();
+        return;
+      }
+      this.loading = true;
+      if (this.game.ui.screen === this) this.layout();
+      try {
+        const res = await OpusCloud.resolve();
+        this.worlds = Array.isArray(res.worlds) ? res.worlds.slice() : [];
+      } catch (e) {
+        const c = e && e.code;
+        if (c === 'NO_TOKEN' || c === 'BAD_TOKEN' || c === 'TOKEN_EXPIRED' || c === 'TOKEN_STALE') {
+          this.needLogin = true;
+          this.say('云存档登录已过期，请重新输入密码。', true);
+        } else {
+          this.say('读取云端失败：' + OpusCloud.friendly(e), true);
+        }
+        this.worlds = [];
+      }
+      this.loading = false;
+      if (this.game.ui.screen === this) this.layout();
+    }
+    back() {
+      try { this.game.ui.hideInput(); } catch (e) {}
+      if (this.parent && this.parent.game === this.game) this.game.ui.open(this.parent);
+      else this.game.ui.open(new AccountScreen(this.game, null));
+    }
+    async doDelete() {
+      if (this.busy || !this.auth) return;
+      if (!this.confirm) {
+        this.confirm = true;
+        this.say('', false);
+        this.layout();
+        return;
+      }
+      const code = this.auth.code;
+      this.busy = true; this.busyText = '正在删除存档码和云端世界…';
+      this.layout();
+      try {
+        await OpusCloud.deleteCode();
+        this.busy = false; this.confirm = false;
+        this.auth = null; this.needLogin = false; this.worlds = [];
+        this.doneCode = code;
+        this.say('存档码已删除', false);
+        this.layout();
+      } catch (e) {
+        this.busy = false; this.confirm = false;
+        const c = e && e.code;
+        if (c === 'NO_TOKEN' || c === 'BAD_TOKEN' || c === 'TOKEN_EXPIRED' || c === 'TOKEN_STALE') this.needLogin = true;
+        this.say('删除失败：' + OpusCloud.friendly(e), true);
+        this.layout();
+      }
+    }
+    drawExtra(ui) {
+      const c = ui.ctx, cx = ui.w / 2;
+      const L = (text, y, color) => Font.center(c, cut(text, ui.w - 16), cx, y, color || '#A0A0A0');
+      if (this.busy) {
+        const mid = Math.floor(ui.h / 2 - 10);
+        L('删除存档码', mid - 16, '#FFFFFF');
+        wrapLines(this.busyText || '请稍候…', ui.w - 30, 2).forEach((ln, i) => L(ln, mid + 4 + i * 12, '#E0E0E0'));
+        return;
+      }
+      const comp = this.compact();
+      const base = this.baseY();
+      if (this.doneCode) {
+        L('存档码已删除', base + 12, '#55FF55');
+        L(this.doneCode, base + 28, '#FFFFFF');
+        L('云端全部世界和本机登录状态已清除。', base + 44, '#A0A0A0');
+        L('这台设备上的本机世界不受影响；该码现在可以重新注册。', base + 58, '#A0A0A0');
+        return;
+      }
+      if (!this.auth) {
+        L('还没有登录云存档', base, '#FFFFFF');
+        L('删除存档码前需要先输入存档码和密码登录。', base + 18, '#A0A0A0');
+        L('登录后不会立刻删除，还需要再点一次确认。', base + 32, '#A0A0A0');
+      } else if (this.loading) {
+        L('正在读取云端存档…', base + 12, '#E0E0E0');
+      } else if (this.needLogin) {
+        L('云存档登录已过期', base, '#FFFFFF');
+        L('请重新输入密码后再删除存档码。', base + 18, '#A0A0A0');
+      } else {
+        const code = this.auth.code, n = this.worlds.length;
+        const names = n ? this.worlds.map(w => w.name || '世界').join('、') : '';
+        if (comp) {
+          L('存档码：' + code, 17, '#FFFFFF');
+          L('云端世界：' + n + ' 个' + (n ? '（' + names + '）' : ''), 28, '#E0E0E0');
+          L('删除后该码和云端全部世界失效；本机世界不受影响。', 39, '#FFB060');
+        } else {
+          L('当前存档码：' + code, base, '#FFFFFF');
+          L('云端世界：' + n + ' 个' + (n ? '（' + names + '）' : ''), base + 14, '#E0E0E0');
+          L('删除后：这个存档码和云端全部世界立即失效，不能恢复。', base + 32, '#FFB060');
+          L('其他设备不能再登录此码；这台设备上的本机世界不受影响。', base + 46, '#FFB060');
+          if (this.confirm) L('再点一次下面的红色按钮确认永久删除。', base + 66, '#FF6060');
+        }
+      }
+      if (this.note && !this.doneCode) {
+        const lines = wrapLines(this.note, ui.w - 18, comp && ui.h < 180 ? 1 : 2);
+        const startY = comp ? (base + 54) : (ui.h - 104 - (lines.length - 1) * 10);
+        lines.forEach((ln, i) => Font.center(c, ln, cx, startY + i * 10, this.noteBad ? '#FF7777' : '#A0A0A0'));
+      }
+    }
+    onEsc() { this.back(); }
+  }
+  window.OpusCloudDeleteScreen = OpusCloudDeleteScreen;
 
   // --------------------------- 自动同步钩子 ---------------------------
   // 每 3 分钟一次；只在单机或 P2P 房主下生效，P2P 访客不同步。
