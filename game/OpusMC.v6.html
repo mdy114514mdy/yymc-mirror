@@ -1023080,7 +1023080,7 @@ Game.prototype.capturePanorama = function (size = 512) {
       case 'CODE_EXISTS': return '这个存档码已被占用，请返回换一个';
       case 'CODE_NOT_FOUND': return '这个存档码不存在';
       case 'INVALID_AUTHKEY': return '密码格式不符合要求';
-      case 'TOO_LARGE': return '存档超过云端大小上限（50MB）';
+      case 'TOO_LARGE': return '存档超过云端大小上限（100MB）';
       case 'INVALID_SIZE': return '存档大小异常';
       case 'CONFLICT': return '云端刚被其他设备更新，请稍后再试';
       case 'NO_TOKEN': case 'BAD_TOKEN': case 'TOKEN_EXPIRED': case 'TOKEN_STALE':
@@ -1023268,7 +1023268,7 @@ Game.prototype.capturePanorama = function (size = 512) {
         const exp = await SaveExport.exportRaw(world, opts.progress);
         const zipBytes = SaveExport.zip(exp.files);
         const size = zipBytes.byteLength;
-        const maxBytes = (opts.maxMB || 50) * 1024 * 1024;
+        const maxBytes = (opts.maxMB || 100) * 1024 * 1024;
         if (size > maxBytes) { const e = new Error('TOO_LARGE'); e.code = 'TOO_LARGE'; throw e; }
         const sha256 = await sha256Hex(zipBytes);
         const name = String(world.name || '世界').slice(0, 48) || '世界';
